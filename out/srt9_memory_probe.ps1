@@ -1,8 +1,20 @@
 # SRT.9D memory probe: run real CPU SRT tests while sampling private bytes
 # of all test processes under target\. ASCII-only output.
+# SRT.10.1: machine-specific paths removed — repository root is resolved
+# relative to this script (out\..), ONNX base comes from -OnnxBase or the
+# SRT_TEST_ONNX_BASE environment variable. Measurement algorithm unchanged.
+param(
+    # ONNX models base (parent of ru-v2-fast/ru-v2-slow)
+    [string]$OnnxBase = $env:SRT_TEST_ONNX_BASE
+)
 $ErrorActionPreference = "Stop"
-$repo = "C:\PocketTTS-GUI-Rust\ShtormTTS-Windows"
-$env:SRT_TEST_ONNX_BASE = "C:\Users\alexa\Downloads\pocket_tts_android\build\onnx"
+# repository root = parent of the out\ directory holding this script
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if (-not $OnnxBase) {
+    Write-Output "FAIL: pass -OnnxBase <path> or set SRT_TEST_ONNX_BASE (parent of ru-v2-fast/ru-v2-slow)"
+    exit 2
+}
+$env:SRT_TEST_ONNX_BASE = $OnnxBase
 $env:Path = "$env:USERPROFILE\.cargo\bin;" + $env:Path
 
 $p = Start-Process -FilePath "cargo" `
