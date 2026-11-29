@@ -1194,9 +1194,12 @@ mod tests {
             .expect(
                 "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B)",
             );
+        // BUG-DENOISE.1: единый resolver — shared <parent>/denoiser/... или
+        // legacy <model_dir>/...; жёсткая проверка без молчаливого пропуска.
+        let resolution = shtorm_engine::denoise::resolve(&model_dir);
         assert!(
-            model_dir.join("dpdfnet2_48khz_hr.onnx").is_file(),
-            "в {} нет dpdfnet2_48khz_hr.onnx",
+            resolution.is_found(),
+            "денойзер не найден для {}: {resolution:?}",
             model_dir.display()
         );
         let d = srt_tmpdir("denoise");
@@ -1273,7 +1276,7 @@ mod tests {
                 )
                 .join("ru-v2-slow")
             });
-        if !no_dn.join("dpdfnet2_48khz_hr.onnx").is_file() {
+        if !shtorm_engine::denoise::resolve(&no_dn).is_found() {
             let (summary, events) = run_single("missing", &no_dn);
             assert!(
                 summary.contains("денойз: модель dpdfnet2_48khz_hr.onnx отсутствует"),

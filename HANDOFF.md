@@ -1,6 +1,9 @@
 # HANDOFF.md — оперативный снимок проекта (читать первым вместе с AGENTS.md)
 
-- **Дата обновления**: 2026-11-29 (BUG-DENOISE — диагностика и исправление
+- **Дата обновления**: 2026-11-29 (BUG-DENOISE.1 — ОДИН общий ресурс
+  `models/denoiser/dpdfnet2_48khz_hr.onnx`, единый resolver с legacy
+  fallback, пакетная упаковка одной копии и манифест — раздел
+  «BUG-DENOISE.1» ниже). Ранее 2026-11-29 (BUG-DENOISE — диагностика и исправление
   жалобы «денойз Off при включённом флажке»: настоящий отказ был не в
   обработке (она работала) — модель `dpdfnet2_48khz_hr.onnx` отсутствует во
   ВСЕХ каталогах моделей/комплектах и не упаковывалась; контракт отчёта
@@ -35,6 +38,70 @@
   chunkpipe; G6.6: CPU-пул каталогов; G6.5: переименование; G6.4:
   адаптивный GUI; G6.3: INT8; G6.2.3: автосохранение; G6.2: гибрид 2×2).
 - **HEAD**: только из Git (`git log -1 --oneline`), не из этого файла.
+
+## BUG-DENOISE.1 — что сделано (общий ресурс DPDFNet)
+
+- **Цель**: в полном portable ровно ОДИН файл
+  `models/denoiser/dpdfnet2_48khz_hr.onnx` для Fast/Slow, FP32/INT8,
+  TXT/SRT и CPU/CUDA. Общий файл НЕ означает общую ONNX-сессию: каждый
+  Pocket по-прежнему лениво создаёт свою сессию; DSP/алгоритм/частоты/
+  attenuation/потоки/UI/словари не менялись.
+- **Единый resolver** `shtorm_engine::denoise::{paths_for, resolve}`:
+  приоритет shared `<parent выбранной модели>/denoiser/...`, затем legacy
+  `<каталог выбранной модели>/...`. Для Custom/direct `Pocket::load` shared
+  всегда вычисляется от родителя фактически выбранной модели (не от CWD,
+  без поиска по диску); legacy другой Pocket-модели не используется.
+  `Found` возвращает ровно один путь; `Missing` — оба ожидаемых пути;
+  `Invalid` (каталог вместо файла, ошибка доступа) — Failed. Повреждённый
+  shared НЕ переключается на legacy: `Denoiser::load` падает → `LoadFailed`.
+- **Встроено в три точки**: `Pocket::clean` (фактическая ленивая загрузка),
+  `app_core::worker::real_worker_factory` (ранний Missing только при
+  отсутствии ОБОИХ путей; Invalid идёт в Failed) и
+  `gui::job::denoise_missing_warning` (сообщение с обоими путями,
+  источником Ceva-IP/DPDFNet и причиной для Invalid). `Off` проверяется
+  заданием до resolver.
+- **Упаковка** `tools/build-portable.ps1`: проверка/выбор источника ДО
+  копирования большого payload — shared, иначе legacy Fast, иначе legacy
+  Slow (детерминированно; две копии источника не требуются). Неверный
+  SHA256 выбранного источника останавливает сборку без переключения;
+  отсутствие всех — остановка с инструкцией и обоими путями. В комплект
+  копируется одна shared-копия, в `ru-v2-fast/slow` DPDFNet нет; манифест
+  содержит `denoiser.path`, `source_layout`, один размер/SHA256 и одну
+  запись в `models[]`. `-SkipDenoiser`/`-SkipModels` — light-комплект без
+  файла/лицензии.
+- **Документация**: AGENTS (постоянный контракт), README, portable
+  README/THIRD_PARTY_NOTICES, docs/PORTABLE_BUILD.md — новый layout,
+  legacy fallback и политика полной/лёгкой сборки.
+- **Реальные проверки** (CPU, ORT CPU DLL, seed 42, строгие env):
+  `real_denoise_both_models_shared_and_legacy` — Fast и Slow, shared
+  (Parent/denoiser) и legacy (в каталоге модели): все четыре Applied;
+  `real_denoise_applied_downstream_proof` — 99.99% сэмплов изменены,
+  ON-выход побитово == независимо пересчитанный cleaned-буфер (shared);
+  `real_denoise_corrupt_shared_fails_without_legacy_fallback` — повреждённый
+  shared при валидном legacy даёт LoadFailed, fallback нет;
+  `real_denoise_missing_matches_off_user_scenario` — OFF == ON(missing)
+  побитово, per-chunk Missing, раннее предупреждение до пула;
+  `real_denoise_short_and_empty_buffers_are_skipped` — Skipped/Missing;
+  `real_denoise_off_on_off_between_jobs_without_restart` — OFF→ON→OFF;
+  `real_denoise_hybrid_p2_shared` — P=2, 2/2 файла, в каждом журнале
+  «Денойз: применён к» (путь дочерних процессов/IPC);
+  `real_srt_denoise_reported_in_summary` — single+batch SRT, shared:
+  «Денойз: применён к» в сводке и логе таймингов, Missing-ветка.
+- **Упаковочные сценарии** (skip-режимы для скорости): shared-источник →
+  одна копия, `source_layout=shared`; legacy в обоих каталогах →
+  детерминированно legacy-fast; только Fast и только Slow legacy → оба
+  принимаются; повреждённый shared + валидный legacy → отказ без fallback;
+  нет всех файлов → отказ с обоими путями; `-SkipDenoiser` → нет файла,
+  лицензии и записей манифеста.
+- **Проверки форматирования/статики**: fmt OK; clippy 0 предупреждений
+  (glow и sw). `cargo test --release --workspace` — **444 passed / 0 failed
+  / 50 ignored** при прогоне с `CARGO_TARGET_DIR` на реальный target
+  (через junction `repo\target` тест `empty_dir_is_failure` видел reparse в
+  пути exe; RAM-адаптация пресета зависит от свободной памяти стенда).
+- **Не менялось**: качественные/скоростные настройки, DSP, sample rate,
+  attenuation, число потоков, IPC/пул, UI, словари; автоскачивания нет;
+  ONNX в Git не добавлен. Полный portable собирается из финального HEAD
+  ветки; ZIP не создавался (по указанию пользователя).
 
 ## BUG-DENOISE — что сделано (диагностика и исправление DPDFNet)
 
@@ -1462,10 +1529,11 @@ G6.5).
   готовы).
 - Денойз DPDFNet: РЕАЛЬНЫЙ инференс впервые выполнен в BUG-DENOISE
   (CPU FP32/INT8, CUDA-Pocket, P=2 IPC, batch, SRT; модель Ceva-IP/DPDFNet
-  из HF-кэша; downstream-доказательство побитовым пересчётом). Модель
-  по-прежнему не входит в комплекты по умолчанию — файл кладёт
-  пользователь в каталог модели (см. README-PORTABLE); decode_steps>1
-  не мерили.
+  из HF-кэша; downstream-доказательство побитовым пересчётом). С
+  BUG-DENOISE.1 стандартный полный комплект содержит ОДИН общий файл
+  `models/denoiser/dpdfnet2_48khz_hr.onnx`; приложение принимает legacy
+  копию в каталоге выбранной модели, повреждённый shared даёт Failed без
+  fallback (см. README-PORTABLE и AGENTS); decode_steps>1 не мерили.
 - WAV > ~4 ГиБ — явная ошибка (RF64/разбиение — будущая функция).
 - RTF GUI включает загрузку моделей (короткие тексты: RTF>1 — норма).
 - Портативный комплект проверен на машине разработки; чистая Windows VM

@@ -100,22 +100,16 @@ pub struct DenoiseReport {
     pub first_skip: Option<String>,
 }
 
-/// Денойз в параллельном пути: если очистка запрошена, но файла модели нет,
-/// каждый чанк должен получить явный статус Missing (не молчаливый Off).
+/// Денойз в параллельном пути: если очистка запрошена, но единый resolver
+/// не нашёл НИ общего, НИ legacy файла, каждый чанк должен получить явный
+/// статус Missing (не молчаливый Off). Invalid shared/legacy (каталог,
+/// ошибка доступа) НЕ превращается в Missing: движок сообщит Failed.
 /// Чистая функция — тестируется без ONNX.
 pub fn denoise_precheck(
     requested: bool,
-    model_present: bool,
+    resolution: &shtorm_engine::denoise::DenoiseResolution,
 ) -> Option<crate::pool::DenoiseChunkStatus> {
-    (requested && !model_present).then_some(crate::pool::DenoiseChunkStatus::Missing)
-}
-
-/// Решение о включении DPDFNet на экземпляре движка: только если очистка
-/// запрошена заданием И файл модели существует. Чистая функция (тестируется
-/// без модели); фактическое применение всё равно подтверждается per-chunk
-/// CleanOutcome::Applied.
-pub fn resolve_denoise(requested: bool, model_file_exists: bool) -> bool {
-    requested && model_file_exists
+    (requested && resolution.is_missing()).then_some(crate::pool::DenoiseChunkStatus::Missing)
 }
 
 impl DenoiseReport {
@@ -351,29 +345,36 @@ mod tests {
 mod denoise_tests {
     use super::*;
 
-    /// Решение о включении очистки на экземпляре (A4): чистая функция —
-    /// регрессионный тест без настоящей модели DPDFNet.
+    /// Ранний статус Missing — только при честном отсутствии ОБОИХ путей.
+    /// Invalid (каталог/ошибка доступа) и Found не маскируются.
     #[test]
-    fn resolve_denoise_decision() {
-        // не запрошено -> всегда выключено, независимо от файла
-        assert!(!resolve_denoise(false, true));
-        assert!(!resolve_denoise(false, false));
-        // запрошено и модель есть -> включаем
-        assert!(resolve_denoise(true, true));
-        // запрошено, модели нет -> НЕ включаем (прогон без очистки + сообщение)
-        assert!(!resolve_denoise(true, false));
-    }
-
-    #[test]
-    fn denoise_precheck_flags_missing_model() {
+    fn denoise_precheck_flags_only_missing_both_paths() {
         use crate::pool::DenoiseChunkStatus;
+        use shtorm_engine::denoise::{DenoisePaths, DenoiseResolution, DenoiseSource};
+        let paths = DenoisePaths {
+            shared: Some(PathBuf::from(r"C:\models\denoiser\dpdfnet2_48khz_hr.onnx")),
+            legacy: PathBuf::from(r"C:\models\ru-v2-fast\dpdfnet2_48khz_hr.onnx"),
+        };
+        let missing = DenoiseResolution::Missing(paths.clone());
+        let found = DenoiseResolution::Found {
+            path: paths.shared.clone().unwrap(),
+            source: DenoiseSource::Shared,
+            paths: paths.clone(),
+        };
+        let invalid = DenoiseResolution::Invalid {
+            path: paths.shared.clone().unwrap(),
+            source: DenoiseSource::Shared,
+            reason: "каталог вместо файла".into(),
+            paths,
+        };
         assert_eq!(
-            denoise_precheck(true, false),
+            denoise_precheck(true, &missing),
             Some(DenoiseChunkStatus::Missing)
         );
-        assert_eq!(denoise_precheck(true, true), None);
-        assert_eq!(denoise_precheck(false, false), None);
-        assert_eq!(denoise_precheck(false, true), None);
+        assert_eq!(denoise_precheck(true, &found), None);
+        assert_eq!(denoise_precheck(true, &invalid), None);
+        assert_eq!(denoise_precheck(false, &missing), None);
+        assert_eq!(denoise_precheck(false, &found), None);
     }
 
     #[test]

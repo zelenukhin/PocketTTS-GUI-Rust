@@ -10,7 +10,7 @@ use shtorm_engine::{
     high_shelf, resample, Device, EosTail, LoadOptions, ModelPrecision, Pocket, POCKET_RATE,
 };
 
-use crate::pipeline::{resolve_denoise, PipelineOptions};
+use crate::pipeline::PipelineOptions;
 use crate::pool::{ChunkAudio, ChunkWorker, DenoiseChunkStatus, Task};
 use shtorm_engine::denoise as denoise_mod;
 
@@ -93,13 +93,17 @@ pub fn real_worker_factory(
         engine.eos_tail_short = params.eos_tail_short;
         engine.eos_tail_long = params.eos_tail_long;
         engine.anti_repeat = params.anti_repeat;
-        let denoise_model = model_dir.join(denoise_mod::MODEL_FILE);
-        let model_present = denoise_model.exists();
-        engine.denoise_on = resolve_denoise(denoise_requested, model_present);
-        // A4-фикс 1.3: при отсутствии модели каждый чанк получает явный
+        // BUG-DENOISE.1: единый контракт разрешения (shared/legacy) — тот же,
+        // что в Pocket::clean и в раннем предупреждении GUI. Запрошенная
+        // очистка остаётся включённой на экземпляре: clean сам вернёт
+        // Missing (нет обоих файлов) или Failed (каталог/ошибка доступа/
+        // повреждённый общий файл) — без переключения на legacy.
+        let denoise_resolution = denoise_mod::resolve(&model_dir);
+        engine.denoise_on = denoise_requested;
+        // A4-фикс 1.3: при отсутствии ОБОИХ путей каждый чанк получает явный
         // статус Missing в параллельном/последовательном путях.
         let denoise_missing =
-            crate::pipeline::denoise_precheck(denoise_requested, model_present).is_some();
+            crate::pipeline::denoise_precheck(denoise_requested, &denoise_resolution).is_some();
         Ok(RealWorker {
             engine,
             voice: voice.clone(),

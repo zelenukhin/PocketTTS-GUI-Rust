@@ -22,11 +22,181 @@ use ort::session::Session;
 use ort::value::Tensor;
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const RATE: u32 = 48_000;
 pub const MODEL_FILE: &str = "dpdfnet2_48khz_hr.onnx";
+/// Shared DPDFNet resource directory **next to the selected Pocket model
+/// directory** (`<models>/denoiser/dpdfnet2_48khz_hr.onnx`). This is not a
+/// second model: one file serves Fast, Slow, both precisions, TXT/SRT and
+/// CPU/CUDA. Separate Pocket instances still own separate ONNX sessions.
+pub const MODEL_SUBDIR: &str = "denoiser";
+
+/// Where the denoiser was found for the selected Pocket model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenoiseSource {
+    /// The shared resource next to the model directory (preferred).
+    Shared,
+    /// Backward-compatible file inside the selected model directory.
+    Legacy,
+}
+
+impl DenoiseSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            DenoiseSource::Shared => "общий",
+            DenoiseSource::Legacy => "legacy рядом с выбранной моделью",
+        }
+    }
+}
+
+/// The two candidate locations for a selected Pocket model. `shared` is
+/// `None` only when `model_dir` has no parent at all (a filesystem root or an
+/// empty path): then there is no unambiguous shared directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenoisePaths {
+    pub shared: Option<PathBuf>,
+    pub legacy: PathBuf,
+}
+
+/// Result of the single DPDFNet resource contract used by the engine, the
+/// worker pre-check and the GUI warning.
+///
+/// * `Found` — use exactly this file. A corrupt file is a **Failed** at
+///   load time; it must NOT fall back to the other location.
+/// * `Missing` — neither location has a file (honest Missing).
+/// * `Invalid` — a candidate exists but is a directory/unreadable: **Failed**,
+///   no fallback (a damaged shared file must not silently use legacy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenoiseResolution {
+    Found {
+        path: PathBuf,
+        source: DenoiseSource,
+        paths: DenoisePaths,
+    },
+    Missing(DenoisePaths),
+    Invalid {
+        path: PathBuf,
+        source: DenoiseSource,
+        reason: String,
+        paths: DenoisePaths,
+    },
+}
+
+impl DenoiseResolution {
+    pub fn is_found(&self) -> bool {
+        matches!(self, DenoiseResolution::Found { .. })
+    }
+
+    pub fn is_missing(&self) -> bool {
+        matches!(self, DenoiseResolution::Missing(_))
+    }
+
+    pub fn found(&self) -> Option<(&Path, DenoiseSource)> {
+        match self {
+            DenoiseResolution::Found { path, source, .. } => Some((path, *source)),
+            _ => None,
+        }
+    }
+
+    pub fn paths(&self) -> &DenoisePaths {
+        match self {
+            DenoiseResolution::Found { paths, .. }
+            | DenoiseResolution::Missing(paths)
+            | DenoiseResolution::Invalid { paths, .. } => paths,
+        }
+    }
+}
+
+/// Candidate paths for the **selected** model directory. The shared path is
+/// always derived from that directory's parent, never from the process CWD
+/// and never by scanning other model directories:
+///
+/// * portable Fast/Slow: `<models>/ru-v2-fast` -> `<models>/denoiser/...`;
+/// * Custom / direct `Pocket::load`: `<base>/<custom>` -> `<base>/denoiser/...`
+///   (the selected model's parent is the explicit base);
+/// * a relative model path keeps the caller's OS semantics, but the shared
+///   path is still `selected_model.parent()/denoiser`, not `CWD/denoiser`
+///   picked independently.
+///
+/// The legacy fallback is only `<selected model dir>/dpdfnet2_48khz_hr.onnx`
+/// — never another Pocket model's copy.
+pub fn paths_for(model_dir: &Path) -> DenoisePaths {
+    let legacy = model_dir.join(MODEL_FILE);
+    let shared = model_dir
+        .parent()
+        .map(|parent| parent.join(MODEL_SUBDIR).join(MODEL_FILE));
+    DenoisePaths { shared, legacy }
+}
+
+enum Presence {
+    File,
+    Missing,
+    Invalid(String),
+}
+
+fn presence(path: &Path) -> Presence {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Presence::File,
+        Ok(m) if m.is_dir() => Presence::Invalid(format!(
+            "путь является каталогом, ожидался файл: {}",
+            path.display()
+        )),
+        Ok(_) => Presence::Invalid(format!(
+            "путь не является обычным файлом: {}",
+            path.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Presence::Missing,
+        Err(e) => Presence::Invalid(format!("ошибка доступа к {}: {e}", path.display())),
+    }
+}
+
+/// Resolve the one DPDFNet file for [model_dir].
+///
+/// Priority: shared `<parent>/denoiser/file`, then legacy
+/// `<model_dir>/file`. A present-but-invalid shared candidate stops the
+/// search (Failed), so a damaged shared file can never be masked by a valid
+/// legacy copy. Absence of both is Missing. `Off` is a task decision and is
+/// checked by the caller before calling this resolver.
+pub fn resolve(model_dir: &Path) -> DenoiseResolution {
+    let paths = paths_for(model_dir);
+    if let Some(shared) = &paths.shared {
+        match presence(shared) {
+            Presence::File => {
+                return DenoiseResolution::Found {
+                    path: shared.clone(),
+                    source: DenoiseSource::Shared,
+                    paths,
+                }
+            }
+            Presence::Invalid(reason) => {
+                return DenoiseResolution::Invalid {
+                    path: shared.clone(),
+                    source: DenoiseSource::Shared,
+                    reason,
+                    paths,
+                }
+            }
+            Presence::Missing => {}
+        }
+    }
+    match presence(&paths.legacy) {
+        Presence::File => DenoiseResolution::Found {
+            path: paths.legacy.clone(),
+            source: DenoiseSource::Legacy,
+            paths,
+        },
+        Presence::Invalid(reason) => DenoiseResolution::Invalid {
+            path: paths.legacy.clone(),
+            source: DenoiseSource::Legacy,
+            reason,
+            paths,
+        },
+        Presence::Missing => DenoiseResolution::Missing(paths),
+    }
+}
+
 /// Окно STFT (точек): минимальная длина входа (на 48 кГц), которую сеть
 /// способна обработать; короче — вход возвращается без инференса (`run`).
 pub const N: usize = 960;
@@ -234,6 +404,174 @@ mod tests {
             let s = w[i] * w[i] + w[i + HOP] * w[i + HOP];
             assert!((s - 1.0).abs() < 1e-5, "{i}: {s}");
         }
+    }
+
+    // ---- BUG-DENOISE.1: one shared resource with legacy fallback ----
+
+    fn sandbox(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!(
+            "pockettts_denoise_resolver_{}_{}_{}",
+            std::process::id(),
+            tag,
+            nanos
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn put_file(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"fake-onnx").unwrap();
+    }
+
+    fn put_dir(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn shared_wins_for_fast_and_slow() {
+        let base = sandbox("shared_wins");
+        let models = base.join("models");
+        let shared = models.join(MODEL_SUBDIR).join(MODEL_FILE);
+        put_file(&shared);
+        for name in ["ru-v2-fast", "ru-v2-slow"] {
+            let model = models.join(name);
+            put_file(&model.join(MODEL_FILE)); // legacy exists too
+            let r = resolve(&model);
+            assert!(r.is_found(), "{name}: {r:?}");
+            let (path, source) = r.found().unwrap();
+            assert_eq!(source, DenoiseSource::Shared);
+            assert_eq!(path, shared);
+        }
+    }
+
+    #[test]
+    fn legacy_only_works_for_fast_and_slow() {
+        let base = sandbox("legacy_only");
+        let models = base.join("models");
+        for name in ["ru-v2-fast", "ru-v2-slow"] {
+            let model = models.join(name);
+            put_file(&model.join(MODEL_FILE));
+            let r = resolve(&model);
+            assert!(r.is_found(), "{name}: {r:?}");
+            let (path, source) = r.found().unwrap();
+            assert_eq!(source, DenoiseSource::Legacy);
+            assert_eq!(path, model.join(MODEL_FILE));
+        }
+    }
+
+    #[test]
+    fn custom_model_uses_sibling_shared_else_legacy() {
+        let base = sandbox("custom");
+        let shared = base.join(MODEL_SUBDIR).join(MODEL_FILE);
+        let model = base.join("my-voice");
+        put_file(&model.join(MODEL_FILE));
+        // no shared yet: legacy of the selected model
+        let r = resolve(&model);
+        assert_eq!(r.found().unwrap().1, DenoiseSource::Legacy);
+        // shared appears: it has priority
+        put_file(&shared);
+        let r = resolve(&model);
+        assert_eq!(r.found().unwrap().1, DenoiseSource::Shared);
+        assert_eq!(r.found().unwrap().0, shared);
+    }
+
+    #[test]
+    fn missing_reports_both_expected_paths() {
+        let base = sandbox("missing");
+        let model = base.join("models").join("ru-v2-fast");
+        put_dir(&model);
+        let r = resolve(&model);
+        assert!(r.is_missing(), "{r:?}");
+        let p = r.paths();
+        assert_eq!(
+            p.shared.as_deref(),
+            Some(
+                base.join("models")
+                    .join(MODEL_SUBDIR)
+                    .join(MODEL_FILE)
+                    .as_path()
+            )
+        );
+        assert_eq!(p.legacy, model.join(MODEL_FILE));
+    }
+
+    #[test]
+    fn shared_directory_is_failed_not_legacy() {
+        let base = sandbox("shared_dir");
+        let model = base.join("models").join("ru-v2-slow");
+        put_file(&model.join(MODEL_FILE)); // valid legacy must NOT be used
+        let shared = base.join("models").join(MODEL_SUBDIR).join(MODEL_FILE);
+        put_dir(&shared);
+        match resolve(&model) {
+            DenoiseResolution::Invalid {
+                path,
+                source,
+                reason,
+                ..
+            } => {
+                assert_eq!(source, DenoiseSource::Shared);
+                assert_eq!(path, shared);
+                assert!(reason.contains("каталог"), "{reason}");
+            }
+            other => panic!("ожидался Invalid shared, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_directory_is_invalid() {
+        let base = sandbox("legacy_dir");
+        let model = base.join("models").join("ru-v2-fast");
+        put_dir(&model.join(MODEL_FILE));
+        match resolve(&model) {
+            DenoiseResolution::Invalid {
+                path,
+                source,
+                reason,
+                ..
+            } => {
+                assert_eq!(source, DenoiseSource::Legacy);
+                assert_eq!(path, model.join(MODEL_FILE));
+                assert!(reason.contains("каталог"), "{reason}");
+            }
+            other => panic!("ожидался Invalid legacy, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn another_models_legacy_is_never_used() {
+        let base = sandbox("other_model");
+        let models = base.join("models");
+        put_file(&models.join("ru-v2-fast").join(MODEL_FILE));
+        let slow = models.join("ru-v2-slow");
+        put_dir(&slow);
+        let r = resolve(&slow);
+        assert!(
+            r.is_missing(),
+            "чужая модель не должна подхватываться: {r:?}"
+        );
+    }
+
+    #[test]
+    fn root_model_has_no_shared_candidate() {
+        if cfg!(windows) {
+            let p = paths_for(Path::new("C:\\"));
+            assert!(p.shared.is_none(), "{p:?}");
+            assert_eq!(p.legacy, Path::new("C:\\").join(MODEL_FILE));
+        }
+    }
+
+    #[test]
+    fn relative_model_derives_shared_from_its_parent() {
+        let p = paths_for(Path::new("models").join("ru-v2-fast").as_path());
+        assert_eq!(
+            p.shared,
+            Some(Path::new("models").join(MODEL_SUBDIR).join(MODEL_FILE))
+        );
     }
 
     /// DENOISER=…/dpdfnet2_48khz_hr.onnx IN=… (48 kHz f32 raw) OUT=… ORT_DYLIB_PATH=…

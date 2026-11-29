@@ -37,8 +37,10 @@ HuggingFace в рантайме не используется — модели �
   (Named Pipes, PCM бинарными кадрами, Job Object — без сиротских
   процессов). Детерминизм: WAV зависит только от модели/точности/T/seed.
 - EOS / анти-повторы / «яркость» (high-shelf +8 дБ) / денойз DPDFNet —
-  как в teratts-android (модель `dpdfnet2_48khz_hr.onnx` ищется в каталоге
-  модели; в стандартный portable-комплект входит, см. README-PORTABLE).
+  как в teratts-android: единый resolver ищет ОДИН общий файл
+  `models/denoiser/dpdfnet2_48khz_hr.onnx` (Fast/Slow/FP32/INT8/TXT/SRT),
+  затем legacy-копию рядом с выбранной Pocket-моделью; в стандартный
+  portable-комплект входит ровно один общий файл (см. README-PORTABLE).
 - Настройки — собственный JSON с round-trip неизвестных ключей.
 
 ## Сборка из исходников

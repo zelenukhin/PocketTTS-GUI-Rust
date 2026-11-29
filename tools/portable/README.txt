@@ -46,9 +46,11 @@ Layout:
                                        modes, quantized versions do not exist)
                                        runtime.json in each model directory
                                        holds the Standard-mode char_rules.
-                                       Denoiser model:
-                                       dpdfnet2_48khz_hr.onnx (standard
-                                       full kit; see Denoise below).
+  models/denoiser/                     ONE shared DPDFNet speech-cleaning
+    dpdfnet2_48khz_hr.onnx             resource for BOTH models, both
+                                       precisions and TXT/SRT (standard full
+                                       kit; see Denoise below). No copies in
+                                       ru-v2-fast/ru-v2-slow.
   onnxruntime/cpu/onnxruntime.dll       CPU ONNX Runtime 1.23.2
   onnxruntime/cuda/                     CUDA ONNX Runtime + providers + CUDA/cuDNN DLLs
   ffmpeg/ffmpeg.exe                     MP3/Opus encoder (GPLv3 build)
@@ -82,22 +84,26 @@ Important:
     no silent fallback to FP32.
   * Denoise (DPDFNet): the "Очистка звука (DPDFNet)" checkbox applies the
     Ceva DPDFNet speech-enhancement network to the finished speech. The
-    STANDARD FULL kit ships the official model in BOTH model directories:
-    models/ru-v2-fast/dpdfnet2_48khz_hr.onnx and
-    models/ru-v2-slow/dpdfnet2_48khz_hr.onnx (10,493,337 bytes, SHA256
+    STANDARD FULL kit ships EXACTLY ONE shared resource:
+    models/denoiser/dpdfnet2_48khz_hr.onnx (10,493,337 bytes, SHA256
     7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B,
     Apache-2.0 — the full license text is in
     LICENSES/DPDFNet-Apache-2.0.txt, source
-    https://huggingface.co/Ceva-IP/DPDFNet/tree/main/onnx). The build script
-    verifies the SHA256 and REFUSES to build a standard kit without the
-    model. Light/diagnostic kits built explicitly with -SkipDenoiser (or
-    -SkipModels) do not contain it: synthesis still completes, but every
-    chunk is reported as "модель отсутствует" and the output is bit-identical
-    to denoise OFF; the GUI warns about this BEFORE synthesis starts. You may
-    also add/replace the file yourself in the same model directory. The
-    denoiser session always runs on the CPU EP (also in CUDA mode) — this is
-    intentional (faster than GPU for this small network) and happens lazily
-    on the first chunk.
+    https://huggingface.co/Ceva-IP/DPDFNet/tree/main/onnx). One file serves
+    Fast and Slow, FP32 and INT8, TXT and SRT, CPU and CUDA; separate Pocket
+    instances still own separate ONNX sessions. The application resolves the
+    shared file first and accepts a legacy copy next to the selected Pocket
+    model (models/ru-v2-fast/dpdfnet2_48khz_hr.onnx or the Slow one) for old
+    kits/custom model directories. A damaged shared file is reported as a
+    FAILED cleaning attempt and is never silently replaced by legacy. The
+    build script verifies the SHA256 and REFUSES to build a standard kit
+    without the model. Light/diagnostic kits built explicitly with
+    -SkipDenoiser (or -SkipModels) do not contain it: synthesis still
+    completes, but every chunk is reported as "модель отсутствует" and the
+    output is bit-identical to denoise OFF; the GUI warns about this BEFORE
+    synthesis starts, naming both expected paths. The denoiser session always
+    runs on the CPU EP (also in CUDA mode) — this is intentional (faster than
+    GPU for this small network) and happens lazily on the first chunk.
   * SRT alignment (SRT EXEs): "Максимальное ускорение" (max tempo, x1.1..x3.0,
     default x2.0) limits how much an overlong cue may be compressed;
     "Минимальная пауза" (0..500 ms) keeps a gap to the next cue when borrowing

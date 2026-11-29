@@ -37,8 +37,12 @@ PocketTTS-GUI-Rust-Portable-<date>/
     reference.wav                   # голосовой референс (пользовательский)
     README.txt                      # если reference.wav не включён
   models/
-    ru-v2-fast/                     # только FP32-файлы, без *_int8.onnx
+    ru-v2-fast/                     # PocketTTS-графы FP32 + INT8, runtime.json;
+                                    # DPDFNet здесь НЕТ
     ru-v2-slow/
+    denoiser/
+      dpdfnet2_48khz_hr.onnx        # ОДИН общий DPDFNet (стандартный полный
+                                    # комплект; BUG-DENOISE.1)
   onnxruntime/
     cpu/
       onnxruntime.dll
@@ -99,21 +103,27 @@ powershell -ExecutionPolicy Bypass -File tools\build-portable.ps1 `
   жёсткие ссылки на источник (тот же том) после проверки размера/SHA256.
   Каталог остаётся полноценным; при копировании на другой диск/машину
   Explorer материализует файлы. Без флага — обычное копирование.
-- `-SkipModels`, `-SkipCuda`, `-SkipFfmpeg` — урезанные варианты для
-  диагностики; полный комплект собирается без этих флагов.
+- `-SkipModels`, `-SkipDenoiser`, `-SkipInt8Models`, `-SkipCuda`,
+  `-SkipFfmpeg`, `-SkipCpuExe`, `-SkipSrtExe` — урезанные/диагностические
+  варианты; полный комплект собирается без этих флагов.
 
 Скрипт:
 
-1. собирает `PocketTTS-GUI-Rust.exe` (`cargo build --release --bin PocketTTS-GUI-Rust`);
+1. собирает четыре EXE (TXT/SRT, glow/sw; `cargo build --release` и
+   `--no-default-features --features sw`);
 2. создаёт новый каталог и подкаталоги (без удалений);
-3. копирует exe, CPU ORT (2 DLL), CUDA ORT (15 DLL), ffmpeg, FP32-модели,
-   пример настроек, документацию и лицензии;
+3. копирует EXE, CPU ORT (2 DLL), CUDA ORT (15 DLL), ffmpeg, FP32+INT8
+   модели, ОДИН общий `models/denoiser/dpdfnet2_48khz_hr.onnx`, пример
+   настроек, документацию и лицензии; источник DPDFNet выбирается и
+   проверяется по SHA256 ДО копирования большого payload (shared →
+   legacy Fast → legacy Slow, без fallback при ошибке выбранного);
 4. **для каждого скопированного файла** сверяет размер и SHA256;
-5. проверяет обязательные файлы, отсутствие `*_int8.onnx`, размер
-   `flow_lm_main.onnx`, запуск `ffmpeg.exe -version`, валидность JSON
-   настроек;
+5. проверяет обязательные файлы, отсутствие DPDFNet в `ru-v2-*` и ровно
+   одну общую копию, размер `flow_lm_main.onnx`, запуск
+   `ffmpeg.exe -version`, валидность JSON настроек;
 6. пишет `manifest.json` с версией проекта, git-коммитом, версиями ORT,
-   версией ffmpeg, перечнем файлов с размерами и SHA256.
+   версией ffmpeg, одной записью DPDFNet (`path`, SHA256, лицензия),
+   перечнем файлов с размерами и SHA256.
 
 При сбое частично созданный каталог **не удаляется** (политика проекта:
 никаких рекурсивных удалений) — выберите новый путь.
@@ -172,14 +182,40 @@ CPU↔CUDA в одном сеансе GUI приложение выдаёт че
 
 ## Модели
 
-Модели **FP32-only**: загрузчик всегда использует `flow_lm_main.onnx`;
-`*_int8.onnx` не копируются. В пакет входят только необходимые файлы:
-`flow_lm_main.onnx`, `flow_lm_flow.onnx`, `mimi_decoder.onnx`,
-`mimi_encoder.onnx`, `text_conditioner.onnx`, `tokenizer.model` для fast и
-slow.
+В комплект входят `flow_lm_main.onnx`, `flow_lm_flow.onnx`,
+`mimi_decoder.onnx`, `mimi_encoder.onnx`, `text_conditioner.onnx`,
+`tokenizer.model` и `runtime.json` для fast и slow. FP32 — исходный режим;
+дополнительно копируются три INT8-графа (`flow_lm_main_int8`,
+`flow_lm_flow_int8`, `mimi_decoder_int8`; encoder/text всегда FP32).
+`-SkipInt8Models` — компактный FP32-only комплект.
 
-Лицензия на веса в исходном каталоге не найдена. Поэтому:
+### DPDFNet (BUG-DENOISE.1)
 
+- Стандартный полный комплект содержит **ровно один** общий файл
+  `models/denoiser/dpdfnet2_48khz_hr.onnx` (Ceva-IP/DPDFNet, Apache-2.0,
+  10 493 337 Б, SHA256
+  `7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B`).
+  Он обслуживает Fast и Slow, FP32 и INT8, TXT и SRT, CPU и CUDA; копий в
+  `ru-v2-fast`/`ru-v2-slow` нет. Отдельные экземпляры Pocket сохраняют свои
+  ONNX-сессии.
+- `build-portable.ps1` выбирает источник **до** копирования большого
+  payload: сначала `<ModelsDir>\denoiser\dpdfnet2_48khz_hr.onnx`, затем
+  legacy `<ModelsDir>\ru-v2-fast\...`, затем legacy
+  `<ModelsDir>\ru-v2-slow\...` (детерминированно). Две копии источника не
+  требуются. Если выбранный путь существует, но не является обычным файлом
+  или его SHA256 не совпадает с официальным, сборка **останавливается** с
+  инструкцией — молчаливого переключения на другой источник нет.
+- Приложение использует единый resolver: shared
+  `<parent выбранной модели>/denoiser/...`, затем legacy
+  `<каталог выбранной модели>/...`. Для Custom-каталога/прямого
+  `Pocket::load` общий путь определяется от родителя фактически выбранной
+  модели, не от CWD и без поиска по диску; legacy другой модели не
+  подхватывается. Повреждённый shared — `Failed`, без fallback на legacy;
+  отсутствие обоих — `Missing`; OFF остаётся OFF.
+- `-SkipDenoiser` (или `-SkipModels`) — явный облегчённый/диагностический
+  комплект без файла и лицензии; приложение честно сообщает, что модель
+  отсутствует. ONNX в Git не добавляется.
+- Лицензия на веса Pocket в исходном каталоге не найдена. Поэтому:
 - пакет предназначен для **личного/локального** использования владельцем;
 - **публично распространять модели нельзя** без явного разрешения автора;
 - если разрешения нет — удалите `models/` и положите свои лицензированные

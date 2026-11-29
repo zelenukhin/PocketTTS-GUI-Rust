@@ -270,12 +270,18 @@ $modelFiles = @(
     "tokenizer.model"
 )
 
-# BUG-DENOISE: модель очистки речи DPDFNet — официальный файл Ceva-IP/DPDFNet
-# (Apache-2.0). Стандартный полноценный комплект включает её для ОБЕИХ
-# моделей; хеш фиксирован, чтобы в поставку не попал посторонний файл.
+# BUG-DENOISE.1: DPDFNet — ОДИН общий файл рядом с каталогами моделей
+# (models\denoiser\dpdfnet2_48khz_hr.onnx), а не две копии в Fast/Slow.
+# Скрипт принимает и прежнюю структуру источников: если общего файла нет,
+# детерминированно берётся legacy из ru-v2-fast, иначе из ru-v2-slow.
+# Хеш фиксирован; выбранный источник с неверным хешем останавливает сборку
+# (без молчаливого переключения на другой источник).
+$denoiserSubdir = "denoiser"
 $denoiserFile = "dpdfnet2_48khz_hr.onnx"
 $denoiserSha256 = "7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B"
 $denoiserSourceUrl = "https://huggingface.co/Ceva-IP/DPDFNet/tree/main/onnx"
+$denoiserSrc = $null
+$denoiserSourceKind = "not bundled"
 
 # G6.3: три квантованных графа на модель (main/flow/decoder); encoder/text
 # INT8-версий не имеют и всегда берутся FP32. -SkipInt8Models — компактный
@@ -323,6 +329,53 @@ if (-not $SkipModels) {
                 }
             }
         }
+    }
+
+    # BUG-DENOISE.1: проверить/выбрать ОДИН источник DPDFNet ДО копирования
+    # большого payload. Приоритет: models\denoiser\ (shared), затем legacy
+    # ru-v2-fast, затем legacy ru-v2-slow. Если выбранный путь существует, но
+    # не является обычным файлом или хеш неверен — отказ (не переключаемся
+    # на следующий источник: повреждённый shared не маскируется legacy).
+    if ($SkipDenoiser) {
+        Write-Host "Denoiser : SKIPPED BY REQUEST (-SkipDenoiser, light kit; denoise will report missing model)"
+        $denoiserSourceKind = "skipped (-SkipDenoiser)"
+    } else {
+        $candidates = @(
+            [pscustomobject]@{ Path = (Join-Path (Join-Path $modelsRoot $denoiserSubdir) $denoiserFile); Kind = "shared" },
+            [pscustomobject]@{ Path = (Join-Path (Join-Path $modelsRoot "ru-v2-fast") $denoiserFile); Kind = "legacy-fast" },
+            [pscustomobject]@{ Path = (Join-Path (Join-Path $modelsRoot "ru-v2-slow") $denoiserFile); Kind = "legacy-slow" }
+        )
+        $selected = $null
+        foreach ($c in $candidates) {
+            if (Test-Path -LiteralPath $c.Path) { $selected = $c; break }
+        }
+        if (-not $selected) {
+            throw @"
+Denoiser model missing. The STANDARD FULL portable kit requires exactly ONE
+official DPDFNet speech-enhancement file. Checked (in priority order):
+  shared (preferred): $($candidates[0].Path)
+  legacy-fast:        $($candidates[1].Path)
+  legacy-slow:        $($candidates[2].Path)
+  File:    $denoiserFile
+  Size:    10493337 bytes
+  SHA256:  $denoiserSha256
+  Source:  $denoiserSourceUrl
+  License: Apache-2.0 (full text: tools/portable/DPDFNet-Apache-2.0.txt)
+Put the official file into models\denoiser\ (preferred) or into ONE of the
+legacy model directories, then re-run the build. For an explicit light kit
+WITHOUT denoise pass -SkipDenoiser (the application reports the model missing).
+"@
+        }
+        if (-not (Test-Path -LiteralPath $selected.Path -PathType Leaf)) {
+            throw "Denoiser source is not a regular file: $($selected.Path) [$($selected.Kind)]. Refusing to build; no fallback to another source."
+        }
+        $denoiserHash = (Get-FileHash -LiteralPath $selected.Path -Algorithm SHA256).Hash
+        if ($denoiserHash -ne $denoiserSha256) {
+            throw "Denoiser SHA256 mismatch: $($selected.Path) [$($selected.Kind)] ($denoiserHash, expected $denoiserSha256). Refusing to fall back to another source; use the official file from $denoiserSourceUrl"
+        }
+        $denoiserSrc = $selected.Path
+        $denoiserSourceKind = $selected.Kind
+        Write-Host "Denoiser source : $denoiserSourceKind ($denoiserSrc), SHA256 OK"
     }
 }
 
@@ -408,39 +461,12 @@ if (-not $SkipModels) {
                 Copy-Verified (Join-Path $modelsRoot "$m\$f") (Join-Path $dest "models\$m\$f") -HardLink
             }
         }
-        # BUG-DENOISE (P1 ревью №1): стандартный полноценный комплект
-        # ВКЛЮЧАЕТ проверенную модель очистки DPDFNet для Fast и Slow — без
-        # неё флажок «Очистка звука (DPDFNet)» в поставке бесполезен.
-        # Отсутствие файла в каталоге модели источника ОСТАНАВЛИВАЕТ
-        # стандартную сборку с инструкцией; облегчённый/диагностический
-        # комплект без денойзера — только явный -SkipDenoiser. Файл кладётся
-        # туда, где его ищет приложение: models\<model>\dpdfnet2_48khz_hr.onnx.
-        $denoiserSrc = Join-Path $modelsRoot "$m\$denoiserFile"
-        if ($SkipDenoiser) {
-            Write-Host "Denoiser $m : SKIPPED BY REQUEST (-SkipDenoiser, light kit; denoise will report missing model)"
-        } else {
-            if (-not (Test-Path -LiteralPath $denoiserSrc -PathType Leaf)) {
-                throw @"
-Denoiser model missing: $denoiserSrc
-The STANDARD FULL portable kit requires the DPDFNet speech-enhancement model
-in BOTH ru-v2-fast and ru-v2-slow source model directories.
-  File:    $denoiserFile
-  Size:    10493337 bytes
-  SHA256:  $denoiserSha256
-  Source:  $denoiserSourceUrl
-  License: Apache-2.0 (full text: tools/portable/DPDFNet-Apache-2.0.txt)
-Download the official file and place it into each model directory, then re-run
-the build. To build an explicit light/diagnostic kit WITHOUT denoise, pass
--SkipDenoiser (the application will honestly report the model as missing).
-"@
-            }
-            $denoiserHash = (Get-FileHash -LiteralPath $denoiserSrc -Algorithm SHA256).Hash
-            if ($denoiserHash -ne $denoiserSha256) {
-                throw "Denoiser SHA256 mismatch: $denoiserSrc ($denoiserHash, expected $denoiserSha256). Use the official file from $denoiserSourceUrl"
-            }
-            Copy-Verified $denoiserSrc (Join-Path $dest "models\$m\$denoiserFile") -HardLink
-            Write-Host "Denoiser $m : bundled (SHA256 OK)"
-        }
+    }
+    # BUG-DENOISE.1: ровно одна общая копия; в каталогах Fast/Slow DPDFNet нет.
+    if (-not $SkipDenoiser) {
+        Ensure-Dir ("models\" + $denoiserSubdir)
+        Copy-Verified $denoiserSrc (Join-Path $dest ("models\" + $denoiserSubdir + "\" + $denoiserFile)) -HardLink
+        Write-Host "Denoiser : bundled once as models\$denoiserSubdir\$denoiserFile (source: $denoiserSourceKind, SHA256 OK)"
     }
 } else {
     Write-Utf8NoBom (Join-Path $dest "models\README-MISSING.txt") @"
@@ -451,8 +477,9 @@ flow_lm_flow_int8.onnx and mimi_decoder_int8.onnx into each model directory.
 The optional speech-cleaning model dpdfnet2_48khz_hr.onnx (DPDFNet,
 Apache-2.0, https://huggingface.co/Ceva-IP/DPDFNet/tree/main/onnx,
 SHA256 7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B)
-belongs in each model directory; without it the "Очистка звука (DPDFNet)"
-checkbox reports the model as missing.
+is ONE shared file in models\denoiser\ (preferred; legacy copy in a model
+directory is accepted). Without it the "Очистка звука (DPDFNet)" checkbox
+reports the model as missing.
 "@
 }
 
@@ -536,11 +563,11 @@ if (-not $SkipModels) {
             $required += "models\$m\$f"
         }
         $required += "models\$m\runtime.json"
-        # BUG-DENOISE: в стандартном комплекте модель очистки обязательна
-        if (-not $SkipDenoiser) {
-            $required += "models\$m\$denoiserFile"
-            $required += "LICENSES\DPDFNet-Apache-2.0.txt"
-        }
+    }
+    # BUG-DENOISE.1: ровно один общий файл + лицензия (не в Fast/Slow)
+    if (-not $SkipDenoiser) {
+        $required += ("models\" + $denoiserSubdir + "\" + $denoiserFile)
+        $required += "LICENSES\DPDFNet-Apache-2.0.txt"
     }
 }
 foreach ($rel in $required) {
@@ -595,6 +622,25 @@ if (-not $SkipModels) {
                 throw "flow_lm_main_int8.onnx has an unexpected size (not the quantized graph?): $($int8Main.FullName)"
             }
         }
+        # BUG-DENOISE.1: ни в Fast, ни в Slow не должно быть DPDFNet
+        $legacyCopy = Join-Path $dest "models\$m\$denoiserFile"
+        if (Test-Path -LiteralPath $legacyCopy) {
+            throw "DPDFNet must be a SINGLE shared resource; found an extra copy: $legacyCopy"
+        }
+    }
+    if (-not $SkipDenoiser) {
+        $sharedOut = Join-Path $dest ("models\" + $denoiserSubdir + "\" + $denoiserFile)
+        if (-not (Test-Path -LiteralPath $sharedOut -PathType Leaf)) {
+            throw "Shared DPDFNet missing in distribution: $sharedOut"
+        }
+        $sharedHash = (Get-FileHash -LiteralPath $sharedOut -Algorithm SHA256).Hash
+        if ($sharedHash -ne $denoiserSha256) {
+            throw "Shared DPDFNet SHA256 mismatch in distribution: $sharedHash"
+        }
+        $allCopies = @(Get-ChildItem -LiteralPath (Join-Path $dest "models") -Recurse -File -Filter $denoiserFile)
+        if ($allCopies.Count -ne 1) {
+            throw "The distribution must contain exactly ONE DPDFNet file; found $($allCopies.Count)"
+        }
     }
 }
 
@@ -626,9 +672,7 @@ Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object { $_.FullName -ne
 $modelEntries = @()
 if (-not $SkipModels) {
     foreach ($m in @("ru-v2-fast", "ru-v2-slow")) {
-        # BUG-DENOISE: dpdfnet2_48khz_hr.onnx попадает в манифест ТОЛЬКО если
-        # реально скопирован (файл опционален; отсутствие — штатное состояние)
-        foreach ($f in ($modelFiles + @("runtime.json", "dpdfnet2_48khz_hr.onnx"))) {
+        foreach ($f in ($modelFiles + @("runtime.json"))) {
             $p = Join-Path $dest "models\$m\$f"
             if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
                 continue
@@ -639,6 +683,16 @@ if (-not $SkipModels) {
                 size = $i.Length
                 sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
             }
+        }
+    }
+    # BUG-DENOISE.1: одна запись общего ресурса (не две прежние копии)
+    if (-not $SkipDenoiser) {
+        $dp = Join-Path $dest ("models\" + $denoiserSubdir + "\" + $denoiserFile)
+        $di = Get-Item -LiteralPath $dp
+        $modelEntries += [ordered]@{
+            name = "$denoiserSubdir/$denoiserFile"
+            size = $di.Length
+            sha256 = (Get-FileHash -LiteralPath $dp -Algorithm SHA256).Hash
         }
     }
 }
@@ -665,9 +719,9 @@ $soundtouchInfo = if ($srtExeSrc) {
     "not bundled"
 }
 
-# BUG-DENOISE: явная фиксация состава денойзера в манифесте — включён
-# (стандартный комплект, официальный файл с проверенным SHA256) или
-# отсутствует по ЯВНОЙ причине (облегчённый режим/без моделей).
+# BUG-DENOISE.1: явная фиксация ОДНОГО общего ресурса в манифесте —
+# включён (стандартный комплект, официальный файл с проверенным SHA256)
+# или отсутствует по ЯВНОЙ причине (облегчённый режим/без моделей).
 $denoiserInfo = if ($SkipModels) {
     [ordered]@{ included = $false; reason = "models skipped (-SkipModels)" }
 } elseif ($SkipDenoiser) {
@@ -676,6 +730,8 @@ $denoiserInfo = if ($SkipModels) {
     [ordered]@{
         included = $true
         model = $denoiserFile
+        path = "models/$denoiserSubdir/$denoiserFile"
+        source_layout = $denoiserSourceKind
         size = 10493337
         sha256 = $denoiserSha256
         license = "Apache-2.0"
