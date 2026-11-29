@@ -29,6 +29,12 @@ param(
     [switch]$SkipCuda,
     [switch]$SkipFfmpeg,
     [switch]$SkipInt8Models,
+    # BUG-DENOISE (P1 ревью №1): стандартный ПОЛНОЦЕННЫЙ комплект ОБЯЗАН
+    # содержать проверенную модель очистки DPDFNet для Fast и Slow —
+    # отсутствие файла в каталоге модели источника ОСТАНАВЛИВАЕТ сборку с
+    # инструкцией. Этот флаг — явный облегчённый/диагностический режим БЕЗ
+    # денойзера (приложение тогда честно сообщает «модель отсутствует»).
+    [switch]$SkipDenoiser,
     # G6.8: не включать PocketTTS-GUI-Rust-cpu.exe (программный рендер GUI
     # без OpenGL). По умолчанию комплект содержит ОБА EXE.
     [switch]$SkipCpuExe,
@@ -264,6 +270,13 @@ $modelFiles = @(
     "tokenizer.model"
 )
 
+# BUG-DENOISE: модель очистки речи DPDFNet — официальный файл Ceva-IP/DPDFNet
+# (Apache-2.0). Стандартный полноценный комплект включает её для ОБЕИХ
+# моделей; хеш фиксирован, чтобы в поставку не попал посторонний файл.
+$denoiserFile = "dpdfnet2_48khz_hr.onnx"
+$denoiserSha256 = "7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B"
+$denoiserSourceUrl = "https://huggingface.co/Ceva-IP/DPDFNet/tree/main/onnx"
+
 # G6.3: три квантованных графа на модель (main/flow/decoder); encoder/text
 # INT8-версий не имеют и всегда берутся FP32. -SkipInt8Models — компактный
 # комплект без режима INT8.
@@ -395,19 +408,38 @@ if (-not $SkipModels) {
                 Copy-Verified (Join-Path $modelsRoot "$m\$f") (Join-Path $dest "models\$m\$f") -HardLink
             }
         }
-        # BUG-DENOISE: модель очистки DPDFNet — ОПЦИОНАЛЬНА и НЕ входит в
-        # required-список (приложение строит без неё; очистка тогда честно
-        # сообщает «модель отсутствует»). Раньше файл вообще не копировался
-        # даже при наличии в каталоге модели источника — денойз не мог
-        # попасть ни в один комплект. Копируется туда, где приложение его
-        # ищет: models\<model>\dpdfnet2_48khz_hr.onnx.
-        $denoiserName = "dpdfnet2_48khz_hr.onnx"
-        $denoiserSrc = Join-Path $modelsRoot "$m\$denoiserName"
-        if (Test-Path -LiteralPath $denoiserSrc -PathType Leaf) {
-            Copy-Verified $denoiserSrc (Join-Path $dest "models\$m\$denoiserName") -HardLink
-            Write-Host "Denoiser $m : bundled"
+        # BUG-DENOISE (P1 ревью №1): стандартный полноценный комплект
+        # ВКЛЮЧАЕТ проверенную модель очистки DPDFNet для Fast и Slow — без
+        # неё флажок «Очистка звука (DPDFNet)» в поставке бесполезен.
+        # Отсутствие файла в каталоге модели источника ОСТАНАВЛИВАЕТ
+        # стандартную сборку с инструкцией; облегчённый/диагностический
+        # комплект без денойзера — только явный -SkipDenoiser. Файл кладётся
+        # туда, где его ищет приложение: models\<model>\dpdfnet2_48khz_hr.onnx.
+        $denoiserSrc = Join-Path $modelsRoot "$m\$denoiserFile"
+        if ($SkipDenoiser) {
+            Write-Host "Denoiser $m : SKIPPED BY REQUEST (-SkipDenoiser, light kit; denoise will report missing model)"
         } else {
-            Write-Host "Denoiser $m : not found in source model dir — not bundled (denoise will report missing model)"
+            if (-not (Test-Path -LiteralPath $denoiserSrc -PathType Leaf)) {
+                throw @"
+Denoiser model missing: $denoiserSrc
+The STANDARD FULL portable kit requires the DPDFNet speech-enhancement model
+in BOTH ru-v2-fast and ru-v2-slow source model directories.
+  File:    $denoiserFile
+  Size:    10493337 bytes
+  SHA256:  $denoiserSha256
+  Source:  $denoiserSourceUrl
+  License: Apache-2.0 (full text: tools/portable/DPDFNet-Apache-2.0.txt)
+Download the official file and place it into each model directory, then re-run
+the build. To build an explicit light/diagnostic kit WITHOUT denoise, pass
+-SkipDenoiser (the application will honestly report the model as missing).
+"@
+            }
+            $denoiserHash = (Get-FileHash -LiteralPath $denoiserSrc -Algorithm SHA256).Hash
+            if ($denoiserHash -ne $denoiserSha256) {
+                throw "Denoiser SHA256 mismatch: $denoiserSrc ($denoiserHash, expected $denoiserSha256). Use the official file from $denoiserSourceUrl"
+            }
+            Copy-Verified $denoiserSrc (Join-Path $dest "models\$m\$denoiserFile") -HardLink
+            Write-Host "Denoiser $m : bundled (SHA256 OK)"
         }
     }
 } else {
@@ -416,6 +448,11 @@ Models were intentionally skipped (-SkipModels).
 Place FP32 ru-v2-fast and ru-v2-slow directories here (FP32 graphs are the
 default). For the INT8 mode also add flow_lm_main_int8.onnx,
 flow_lm_flow_int8.onnx and mimi_decoder_int8.onnx into each model directory.
+The optional speech-cleaning model dpdfnet2_48khz_hr.onnx (DPDFNet,
+Apache-2.0, https://huggingface.co/Ceva-IP/DPDFNet/tree/main/onnx,
+SHA256 7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B)
+belongs in each model directory; without it the "Очистка звука (DPDFNet)"
+checkbox reports the model as missing.
 "@
 }
 
@@ -435,6 +472,11 @@ Copy-Template "NVIDIA-CUDA-NOTICE.txt" "LICENSES\NVIDIA-CUDA-NOTICE.txt"
 Copy-Template "FFmpeg-NOTICE.txt" "LICENSES\FFmpeg-NOTICE.txt"
 Copy-Template "MODEL-NOTICE.txt" "LICENSES\MODEL-NOTICE.txt"
 Copy-Template "MSVC-RUNTIME-NOTICE.txt" "LICENSES\MSVC-RUNTIME-NOTICE.txt"
+# BUG-DENOISE: полный текст Apache-2.0 — только когда модель очистки
+# действительно входит в комплект (лицензия сопровождает файл модели)
+if (-not $SkipModels -and -not $SkipDenoiser) {
+    Copy-Template "DPDFNet-Apache-2.0.txt" "LICENSES\DPDFNet-Apache-2.0.txt"
+}
 
 $doc = Join-Path $repo "docs\PORTABLE_BUILD.md"
 if (-not (Test-Path -LiteralPath $doc -PathType Leaf)) {
@@ -494,6 +536,11 @@ if (-not $SkipModels) {
             $required += "models\$m\$f"
         }
         $required += "models\$m\runtime.json"
+        # BUG-DENOISE: в стандартном комплекте модель очистки обязательна
+        if (-not $SkipDenoiser) {
+            $required += "models\$m\$denoiserFile"
+            $required += "LICENSES\DPDFNet-Apache-2.0.txt"
+        }
     }
 }
 foreach ($rel in $required) {
@@ -618,6 +665,25 @@ $soundtouchInfo = if ($srtExeSrc) {
     "not bundled"
 }
 
+# BUG-DENOISE: явная фиксация состава денойзера в манифесте — включён
+# (стандартный комплект, официальный файл с проверенным SHA256) или
+# отсутствует по ЯВНОЙ причине (облегчённый режим/без моделей).
+$denoiserInfo = if ($SkipModels) {
+    [ordered]@{ included = $false; reason = "models skipped (-SkipModels)" }
+} elseif ($SkipDenoiser) {
+    [ordered]@{ included = $false; reason = "explicit light kit (-SkipDenoiser)" }
+} else {
+    [ordered]@{
+        included = $true
+        model = $denoiserFile
+        size = 10493337
+        sha256 = $denoiserSha256
+        license = "Apache-2.0"
+        license_file = "LICENSES/DPDFNet-Apache-2.0.txt"
+        source = $denoiserSourceUrl
+    }
+}
+
 $manifest = [ordered]@{
     product = "PocketTTS-GUI-Rust portable"
     version = $version
@@ -631,6 +697,7 @@ $manifest = [ordered]@{
     }
     ffmpeg = $ffmpegVersion
     soundtouch = $soundtouchInfo
+    denoiser = $denoiserInfo
     models = $modelEntries
     files = $fileEntries
 }
