@@ -93,12 +93,11 @@
   принимаются; повреждённый shared + валидный legacy → отказ без fallback;
   нет всех файлов → отказ с обоими путями; `-SkipDenoiser` → нет файла,
   лицензии и записей манифеста.
-- **Проверки форматирования/статики**: fmt OK; clippy 0 (glow и sw).
-  `cargo test --release --workspace`: см. отчёт PR; в текущем стенде
-  два теста зависят от окружения (RAM-адаптация пресета при занятой 4.6 ГБ
-  памяти внешним 7zG; `empty_dir_is_failure` при прогоне через junction
-  `repo\target`) — не связаны с изменением resolver; сам тест
-  empty_dir PASS при запуске бинаря из реального target-пути.
+- **Проверки форматирования/статики**: fmt OK; clippy 0 предупреждений
+  (glow и sw). `cargo test --release --workspace` — **444 passed / 0 failed
+  / 50 ignored** при прогоне с `CARGO_TARGET_DIR` на реальный target
+  (через junction `repo\target` тест `empty_dir_is_failure` видел reparse в
+  пути exe; RAM-адаптация пресета зависит от свободной памяти стенда).
 - **Не менялось**: качественные/скоростные настройки, DSP, sample rate,
   attenuation, число потоков, IPC/пул, UI, словари; автоскачивания нет;
   ONNX в Git не добавлен. Полный portable собирается из финального HEAD
