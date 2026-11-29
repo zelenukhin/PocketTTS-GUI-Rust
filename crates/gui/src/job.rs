@@ -6259,10 +6259,12 @@ mod tests {
     #[test]
     #[ignore = "реальный синтез: DENOISE_TEST_MODEL_DIR с dpdfnet2_48khz_hr.onnx"]
     fn real_denoise_applied_downstream_proof() {
-        let Some(model_dir) = denoise_real_model_dir() else {
-            eprintln!("SKIP: DENOISE_TEST_MODEL_DIR не задан");
-            return;
-        };
+        // Строгая семантика (P1 ревью №1): real-тест БЕЗ обязательной модели
+        // — явный FAIL (не молчаливый ok/skip); предусловие запуска описано
+        // в отчёте и HANDOFF.
+        let model_dir = denoise_real_model_dir().expect(
+            "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
+        );
         assert!(
             model_dir.join(shtorm_engine::denoise::MODEL_FILE).is_file(),
             "в {} нет {}",
@@ -6358,10 +6360,12 @@ mod tests {
     #[test]
     #[ignore = "реальный движок: DENOISE_TEST_MODEL_DIR с dpdfnet2_48khz_hr.onnx"]
     fn real_denoise_short_and_empty_buffers_are_skipped() {
-        let Some(model_dir) = denoise_real_model_dir() else {
-            eprintln!("SKIP: DENOISE_TEST_MODEL_DIR не задан");
-            return;
-        };
+        // Строгая семантика (P1 ревью №1): real-тест БЕЗ обязательной модели
+        // — явный FAIL (не молчаливый ok/skip); предусловие запуска описано
+        // в отчёте и HANDOFF.
+        let model_dir = denoise_real_model_dir().expect(
+            "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
+        );
         let mut engine = shtorm_engine::Pocket::load(
             &model_dir,
             &shtorm_engine::LoadOptions {
@@ -6422,10 +6426,12 @@ mod tests {
     #[test]
     #[ignore = "реальный синтез: DENOISE_TEST_MODEL_DIR с dpdfnet2_48khz_hr.onnx"]
     fn real_denoise_off_on_off_between_jobs_without_restart() {
-        let Some(model_dir) = denoise_real_model_dir() else {
-            eprintln!("SKIP: DENOISE_TEST_MODEL_DIR не задан");
-            return;
-        };
+        // Строгая семантика (P1 ревью №1): real-тест БЕЗ обязательной модели
+        // — явный FAIL (не молчаливый ok/skip); предусловие запуска описано
+        // в отчёте и HANDOFF.
+        let model_dir = denoise_real_model_dir().expect(
+            "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
+        );
         let d = tmpdir("denoise_switch");
         let text = "Стр+елки час+ов показ+ывали п+олночь, а стрелк+и заст+ыли.";
         let run = |tag: &str, dir: &Path, denoise: bool| {
