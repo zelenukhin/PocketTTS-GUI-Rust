@@ -256,30 +256,70 @@ pub enum CharRulesLoad {
     Warning(String),
 }
 
-/// BUG-DENOISE: раннее предупреждение в журнал ДО загрузки пула: очистка
-/// (DPDFNet) включена флажком, но файла модели нет в каталоге модели.
-/// Статусы чанков будут Missing (не Off), выход побитово равен выключенной
-/// очистке — предупреждение называет файл, каталог и источник модели
-/// (Ceva-IP/DPDFNet), чтобы состояние можно было устранить действием, не
-/// дожидаясь конца синтеза. Чистая функция (юнит-тест без ONNX).
+/// BUG-DENOISE.1: раннее предупреждение в журнал ДО загрузки пула по
+/// ЕДИНОМУ контракту резолвера. Флажок включён:
+/// * оба пути отсутствуют — Missing, предупреждение называет ОБА ожидаемых
+///   пути (общий `models/denoiser/...` и legacy рядом с выбранной моделью)
+///   плюс источник Ceva-IP/DPDFNet;
+/// * найденный путь невалиден (каталог/ошибка доступа) — будет Failed, без
+///   молчаливого переключения на legacy; предупреждение называет проблемный
+///   путь и причину;
+/// * найден валидный файл — предупреждения нет.
+///
+/// Чистая функция (юнит-тест без ONNX).
 pub fn denoise_missing_warning(requested: bool, model_dir: &Path) -> Option<String> {
+    use shtorm_engine::denoise::{resolve, DenoiseResolution};
     if !requested {
         return None;
     }
-    let expected = model_dir.join(shtorm_engine::denoise::MODEL_FILE);
-    if expected.exists() {
-        return None;
+    let resolution = resolve(model_dir);
+    let paths = resolution.paths().clone();
+    let shared = paths
+        .shared
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            "<не применимо: у каталога модели нет родителя для общего denoiser/>".into()
+        });
+    let legacy = paths.legacy.display().to_string();
+    match resolution {
+        DenoiseResolution::Found { .. } => None,
+        DenoiseResolution::Missing(_) => Some(format!(
+            "ВНИМАНИЕ: флажок «Очистка звука (DPDFNet)» включён, но файл {} не найден \
+             ни в общем каталоге, ни рядом с выбранной моделью. Ожидаемые пути:\n\
+             \x20 общий: {}\n\
+             \x20 legacy рядом с выбранной моделью: {}\n\
+             Синтез пройдёт БЕЗ очистки (каждый чанк получит статус «модель \
+             отсутствует», результат неотличим от выключенной очистки). \
+             Положите модель DPDFNet (Ceva-IP/DPDFNet, файл onnx/{}, ~10 МБ) \
+             в общий каталог denoiser/ рядом с моделями (предпочтительно) или \
+             в каталог выбранной модели и запустите задание снова.",
+            shtorm_engine::denoise::MODEL_FILE,
+            shared,
+            legacy,
+            shtorm_engine::denoise::MODEL_FILE
+        )),
+        DenoiseResolution::Invalid {
+            path,
+            source,
+            reason,
+            ..
+        } => Some(format!(
+            "ВНИМАНИЕ: флажок «Очистка звука (DPDFNet)» включён; найден источник \
+             ({}, {}), но использовать его нельзя: {}. Ожидаемые пути:\n\
+             \x20 общий: {}\n\
+             \x20 legacy рядом с выбранной моделью: {}\n\
+             Синтез получит статус «сбой очистки» (Failed), а не Missing/Off; \
+             автоматического переключения на legacy нет. Исправьте файл модели \
+             DPDFNet (Ceva-IP/DPDFNet, onnx/{}) и запустите задание снова.",
+            source.label(),
+            path.display(),
+            reason,
+            shared,
+            legacy,
+            shtorm_engine::denoise::MODEL_FILE
+        )),
     }
-    Some(format!(
-        "ВНИМАНИЕ: флажок «Очистка звука (DPDFNet)» включён, но файл {} не найден \
-         в каталоге модели {} — синтез пройдёт БЕЗ очистки (каждый чанк получит \
-         статус «модель отсутствует», результат неотличим от выключенной очистки). \
-         Положите модель DPDFNet (Ceva-IP/DPDFNet, файл onnx/{}, ~10 МБ) \
-         в каталог модели и запустите задание снова.",
-        shtorm_engine::denoise::MODEL_FILE,
-        model_dir.display(),
-        shtorm_engine::denoise::MODEL_FILE
-    ))
 }
 
 /// char_rules из runtime.json модели (та же логика, что CLI --char-rules).
@@ -2699,27 +2739,63 @@ mod tests {
         d
     }
 
-    /// BUG-DENOISE: раннее предупреждение — чистая функция без ONNX:
-    /// включённый флажок + отсутствие файла модели → Some(сообщение с
-    /// именем файла, каталогом и источником); выключенный флажок или
-    /// наличие файла → None.
+    /// BUG-DENOISE.1: раннее предупреждение по единому контракту —
+    /// Missing называет ОБА пути; найденный shared/legacy даёт None;
+    /// невалидный shared (каталог) даёт Failed-предупреждение без fallback.
     #[test]
     fn denoise_missing_warning_only_when_requested_and_absent() {
-        let d =
-            std::env::temp_dir().join(format!("denoise_warn_{}_{}", std::process::id(), line!()));
-        std::fs::create_dir_all(&d).unwrap();
-        // файла модели нет
-        assert_eq!(denoise_missing_warning(false, &d), None, "флажок выключен");
-        let w = denoise_missing_warning(true, &d).expect("флажок включён, файла нет");
+        let nanos = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        };
+        let root =
+            std::env::temp_dir().join(format!("denoise_warn_{}_{}", std::process::id(), nanos()));
+        let model = root.join("models").join("ru-v2-fast");
+        std::fs::create_dir_all(&model).unwrap();
+        let shared = root
+            .join("models")
+            .join(shtorm_engine::denoise::MODEL_SUBDIR)
+            .join(shtorm_engine::denoise::MODEL_FILE);
+        let legacy = model.join(shtorm_engine::denoise::MODEL_FILE);
+        // ни общего, ни legacy
+        assert_eq!(
+            denoise_missing_warning(false, &model),
+            None,
+            "флажок выключен"
+        );
+        let w = denoise_missing_warning(true, &model).expect("флажок включён, файлов нет");
         assert!(w.contains("dpdfnet2_48khz_hr.onnx"), "{w}");
-        assert!(w.contains(d.display().to_string().as_str()), "{w}");
+        assert!(w.contains(shared.display().to_string().as_str()), "{w}");
+        assert!(w.contains(legacy.display().to_string().as_str()), "{w}");
         assert!(w.contains("Ceva-IP/DPDFNet"), "{w}");
         assert!(w.contains("БЕЗ очистки"), "{w}");
-        // файл появился — предупреждения нет
-        let f = d.join(shtorm_engine::denoise::MODEL_FILE);
-        std::fs::write(&f, b"fake").unwrap();
-        assert_eq!(denoise_missing_warning(true, &d), None);
-        assert_eq!(denoise_missing_warning(false, &d), None);
+        // shared валиден — предупреждения нет (legacy не нужен)
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::write(&shared, b"fake").unwrap();
+        assert_eq!(denoise_missing_warning(true, &model), None);
+        assert_eq!(denoise_missing_warning(false, &model), None);
+
+        // невалидный shared (каталог вместо файла) при валидном legacy:
+        // предупреждение о Failed, не о Missing; fallback не обещается
+        let root2 = std::env::temp_dir().join(format!(
+            "denoise_warn_invalid_{}_{}",
+            std::process::id(),
+            nanos()
+        ));
+        let model2 = root2.join("models").join("ru-v2-slow");
+        std::fs::create_dir_all(&model2).unwrap();
+        std::fs::write(model2.join(shtorm_engine::denoise::MODEL_FILE), b"legacy").unwrap();
+        let shared2 = root2
+            .join("models")
+            .join(shtorm_engine::denoise::MODEL_SUBDIR)
+            .join(shtorm_engine::denoise::MODEL_FILE);
+        std::fs::create_dir_all(&shared2).unwrap();
+        let w2 = denoise_missing_warning(true, &model2).expect("невалидный shared");
+        assert!(w2.contains("каталог"), "{w2}");
+        assert!(w2.contains("Failed"), "{w2}");
+        assert!(w2.contains("нет"), "{w2}");
     }
 
     /// GuiSettings → PipelineOptions: КАЖДЫЙ параметр переносится без потерь
@@ -6136,13 +6212,18 @@ mod tests {
         }
     }
 
-    // ==== BUG-DENOISE: реальные прогоны денойза (модель + ORT) ====
-    // Окружение:
-    //   DENOISE_TEST_MODEL_DIR — каталог модели Pocket, СОДЕРЖАЩИЙ
-    //     dpdfnet2_48khz_hr.onnx (полный комплект: 5 графов FP32 +
-    //     tokenizer + денойзер), например песочница с hardlink-моделями;
-    //   DENOISE_TEST_MODEL_NO_DENOISER — каталог БЕЗ dpdfnet
-    //     (по умолчанию — реальный пользовательский ru-v2-slow);
+    // ==== BUG-DENOISE / BUG-DENOISE.1: реальные прогоны денойза ====
+    // Окружение (строгие предусловия; без них тест падает, а не skip):
+    //   DENOISE_TEST_MODEL_DIR — каталог ОДНОЙ Pocket-модели; денойзер
+    //     находится единым resolver: shared <parent>/denoiser/... или
+    //     legacy <model_dir>/dpdfnet2_48khz_hr.onnx;
+    //   DENOISE_TEST_SHARED_MODELS_ROOT — корень с ru-v2-fast/ru-v2-slow
+    //     и ОДНИМ общим denoiser/dpdfnet2_48khz_hr.onnx;
+    //   DENOISE_TEST_LEGACY_MODELS_ROOT — корень с legacy-файлом в каждом
+    //     каталоге модели (общего denoiser/ нет);
+    //   DENOISE_TEST_CORRUPT_SHARED_MODEL_DIR — модель, у которой shared
+    //     файл повреждён, а legacy валиден (проверка Failed без fallback);
+    //   DENOISE_TEST_MODEL_NO_DENOISER — каталог без общего и legacy файла;
     //   SHTORM_GUI_TEST_DEVICE=cuda — CUDA-инференс Pocket (денойзер
     //     всегда CPU EP — как в production).
     // Голос/ORT — как в остальных real-тестах.
@@ -6151,6 +6232,37 @@ mod tests {
         std::env::var("DENOISE_TEST_MODEL_DIR")
             .ok()
             .map(PathBuf::from)
+    }
+
+    fn denoise_real_models_root(env: &str) -> PathBuf {
+        std::env::var(env).map(PathBuf::from).unwrap_or_else(|_| {
+            panic!(
+                "{env} обязателен: корень с ru-v2-fast/ru-v2-slow и dенойзером \
+                 (shared <root>/denoiser/... или legacy в каждом каталоге модели)"
+            )
+        })
+    }
+
+    /// BUG-DENOISE.1: обязательный реальный источник — общий или legacy.
+    /// Тест падает явно, если resolver не нашёл файл (не молчаливый skip).
+    fn require_real_denoise(model_dir: &Path, expected: shtorm_engine::denoise::DenoiseSource) {
+        let r = shtorm_engine::denoise::resolve(model_dir);
+        let (path, source) = r.found().unwrap_or_else(|| {
+            panic!(
+                "денойзер не найден для {}: {r:?}. Задайте DENOISE_TEST_SHARED_MODELS_ROOT \
+                 или DENOISE_TEST_LEGACY_MODELS_ROOT; ожидались shared \
+                 <parent>/denoiser/dpdfnet2_48khz_hr.onnx либо legacy \
+                 <model_dir>/dpdfnet2_48khz_hr.onnx",
+                model_dir.display()
+            )
+        });
+        assert_eq!(
+            source,
+            expected,
+            "источник денойзера для {}",
+            model_dir.display()
+        );
+        assert!(path.is_file(), "{}", path.display());
     }
 
     fn denoise_real_no_denoiser_dir() -> PathBuf {
@@ -6265,11 +6377,12 @@ mod tests {
         let model_dir = denoise_real_model_dir().expect(
             "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
         );
+        // BUG-DENOISE.1: источник определяется единым resolver (shared или legacy).
+        let resolution = shtorm_engine::denoise::resolve(&model_dir);
         assert!(
-            model_dir.join(shtorm_engine::denoise::MODEL_FILE).is_file(),
-            "в {} нет {}",
-            model_dir.display(),
-            shtorm_engine::denoise::MODEL_FILE
+            resolution.is_found(),
+            "денойзер не найден для {}: {resolution:?}",
+            model_dir.display()
         );
         let d = tmpdir("denoise_proof");
         let text = "Стр+елки час+ов показ+ывали п+олночь, а стрелк+и заст+ыли.";
@@ -6366,6 +6479,12 @@ mod tests {
         let model_dir = denoise_real_model_dir().expect(
             "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
         );
+        let resolution = shtorm_engine::denoise::resolve(&model_dir);
+        assert!(
+            resolution.is_found(),
+            "денойзер не найден для {}: {resolution:?}",
+            model_dir.display()
+        );
         let mut engine = shtorm_engine::Pocket::load(
             &model_dir,
             &shtorm_engine::LoadOptions {
@@ -6432,6 +6551,12 @@ mod tests {
         let model_dir = denoise_real_model_dir().expect(
             "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
         );
+        let resolution = shtorm_engine::denoise::resolve(&model_dir);
+        assert!(
+            resolution.is_found(),
+            "денойзер не найден для {}: {resolution:?}",
+            model_dir.display()
+        );
         let d = tmpdir("denoise_switch");
         let text = "Стр+елки час+ов показ+ывали п+олночь, а стрелк+и заст+ыли.";
         let run = |tag: &str, dir: &Path, denoise: bool| {
@@ -6466,5 +6591,132 @@ mod tests {
             "повторное OFF-задание идентично первому (детерминизм)"
         );
         eprintln!("[switch] OFF→ON→OFF в одном процессе: статусы и файлы корректны");
+    }
+
+    /// BUG-DENOISE.1: РЕАЛЬНЫЙ инференс обеих основных моделей (Fast/Slow)
+    /// из ОДНОГО общего файла и, отдельно, из legacy-копии в каталоге
+    /// каждой модели. Источник обязан совпасть с resolver, статус — Applied.
+    #[test]
+    #[ignore = "реальный синтез: shared+legacy модели и ORT"]
+    fn real_denoise_both_models_shared_and_legacy() {
+        use app_core::pool::ChunkWorker as _;
+        use shtorm_engine::denoise::DenoiseSource;
+        let shared_root = denoise_real_models_root("DENOISE_TEST_SHARED_MODELS_ROOT");
+        let legacy_root = denoise_real_models_root("DENOISE_TEST_LEGACY_MODELS_ROOT");
+        let text = "Стр+елки час+ов показ+ывали п+олночь, а стрелк+и заст+ыли.";
+        for (root, expected, tag) in [
+            (&shared_root, DenoiseSource::Shared, "shared"),
+            (&legacy_root, DenoiseSource::Legacy, "legacy"),
+        ] {
+            for name in ["ru-v2-fast", "ru-v2-slow"] {
+                let model_dir = root.join(name);
+                require_real_denoise(&model_dir, expected);
+                let d = tmpdir(&format!("denoise_{tag}_{name}"));
+                let s = denoise_real_settings(&model_dir, true, &d);
+                let opts = pipeline_options(&s, model_dir.clone(), None);
+                let mut w = real_worker_factory(&opts, 42)(0, 42).unwrap();
+                let audio = w
+                    .process(&app_core::pool::Task {
+                        index: 0,
+                        model_text: text.into(),
+                        pause_s: None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    audio.denoise,
+                    app_core::pool::DenoiseChunkStatus::Applied,
+                    "{tag}/{name}: очистка не применилась"
+                );
+                eprintln!("[denoise] {tag}/{name}: Applied из {}", model_dir.display());
+            }
+        }
+    }
+
+    /// BUG-DENOISE.1: повреждённый общий файл при ВАЛИДНОМ legacy — Failed,
+    /// без молчаливого переключения на legacy. Требуется специальная
+    /// песочница (DENOISE_TEST_CORRUPT_SHARED_MODEL_DIR): валидные графы,
+    /// legacy-денойзер, и повреждённый <parent>/denoiser/...
+    #[test]
+    #[ignore = "реальный движок: повреждённый shared + валидный legacy"]
+    fn real_denoise_corrupt_shared_fails_without_legacy_fallback() {
+        let model_dir = std::env::var("DENOISE_TEST_CORRUPT_SHARED_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                panic!(
+                    "DENOISE_TEST_CORRUPT_SHARED_MODEL_DIR обязателен: каталог модели, \
+                     у которого shared денойзер повреждён, а legacy валиден"
+                )
+            });
+        let r = shtorm_engine::denoise::resolve(&model_dir);
+        match &r {
+            shtorm_engine::denoise::DenoiseResolution::Found { source, .. } => assert_eq!(
+                *source,
+                shtorm_engine::denoise::DenoiseSource::Shared,
+                "для теста нужен именно shared-источник"
+            ),
+            other => panic!("ожидался Found(shared), получено {other:?}"),
+        }
+        let mut engine = shtorm_engine::Pocket::load(
+            &model_dir,
+            &shtorm_engine::LoadOptions {
+                device: shtorm_engine::Device::Cpu,
+                threads: 4,
+                seed: Some(42),
+                precision: shtorm_engine::ModelPrecision::Fp32,
+                profile_dir: None,
+            },
+        )
+        .unwrap();
+        engine.denoise_on = true;
+        let pcm = vec![0.05f32; shtorm_engine::POCKET_RATE as usize];
+        match engine.clean(&pcm) {
+            shtorm_engine::CleanOutcome::LoadFailed(e) => {
+                assert!(!e.is_empty(), "причина Failed пуста");
+                eprintln!("[corrupt-shared] FAILED без fallback: {e}");
+            }
+            other => panic!("ожидался LoadFailed, получено {other:?}"),
+        }
+    }
+
+    /// BUG-DENOISE.1: P>1 (мультипроцессный chunkpipe) с общим DPDFNet:
+    /// два дочерних Pocket-процесса реально применяют очистку, каждый
+    /// журнал содержит «Денойз: применён к». Это проверка изменения
+    /// резолвера в IPC/дочернем пути, не повтор всей P-матрицы.
+    #[test]
+    #[ignore = "реальный CPU-гибрид 2×1 с денойзом: модели + ORT"]
+    fn real_denoise_hybrid_p2_shared() {
+        let root = denoise_real_models_root("DENOISE_TEST_SHARED_MODELS_ROOT");
+        let model_dir = root.join("ru-v2-fast");
+        require_real_denoise(&model_dir, shtorm_engine::denoise::DenoiseSource::Shared);
+        let d = tmpdir("denoise_hybrid_p2");
+        let src = d.join("src");
+        let out = d.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(src.join("one.txt"), "Короткая реплика с очисткой звука.").unwrap();
+        std::fs::write(src.join("two.txt"), "Вторая короткая реплика с очисткой.").unwrap();
+        let mut s = real_settings(OutputFormatChoice::Wav, &out);
+        s.model = ModelChoice::Custom;
+        s.model_dir = model_dir.display().to_string();
+        s.denoise = true;
+        s.chunk_log = true;
+        s.device = DeviceChoice::Cpu;
+        s.parallel_cpu = ps_custom(2, 1, 1, 4);
+        s.clamped();
+        let no_cancel = Arc::new(AtomicBool::new(false));
+        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
+        let res = execute_batch(&s, &src, &no_cancel, &emit);
+        assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
+        let rep = res.batch.expect("batch report");
+        assert_eq!(rep.completed(), 2, "{}", rep.summary());
+        for name in ["one", "two"] {
+            let log = std::fs::read_to_string(out.join(format!("{name}_log.txt")))
+                .unwrap_or_else(|e| panic!("лог {name}: {e}"));
+            assert!(
+                log.contains("Денойз: применён к"),
+                "P>1 [{name}] обязан применить общий денойзер: {log}"
+            );
+        }
+        eprintln!("[denoise-p2] 2/2 файла: общий DPDFNet применён в дочерних процессах");
     }
 }

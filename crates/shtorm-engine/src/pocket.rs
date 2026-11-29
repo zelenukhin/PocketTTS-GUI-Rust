@@ -676,7 +676,9 @@ pub struct Pocket {
     /// Base seed for `say_chunk`; `None` = non-deterministic noise.
     pub seed: Option<u64>,
     rng: rand::rngs::StdRng,
-    /// The model's folder (the denoiser's file lies there too).
+    /// The selected model's folder (Pocket graphs and tokenizer). The
+    /// denoiser is resolved separately: shared `<parent>/denoiser/<file>` or
+    /// legacy `<this dir>/<file>` — see `denoise::resolve`.
     dir: PathBuf,
     /// The speech-enhancement network for the finished speech (denoise.rs): loaded when first
     /// wanted; [denoiser_failed]: it would not load — not tried again.
@@ -705,9 +707,12 @@ pub enum CleanOutcome {
     Applied(Vec<f32>),
     /// Очистка не включена для этого экземпляра.
     Off,
-    /// Файл модели отсутствует в каталоге модели.
+    /// Модель DPDFNet не найдена ни в общем каталоге, ни legacy рядом с
+    /// выбранной Pocket-моделью (честный Missing).
     ModelMissing,
-    /// Загрузка сети не удалась (повторов нет до конца экземпляра).
+    /// Загрузка сети не удалась — включая повреждённый общий файл,
+    /// каталог вместо файла и ошибку доступа (повторов нет до конца
+    /// экземпляра; переключения на legacy НЕТ).
     LoadFailed(String),
     /// Инференс упал.
     RunFailed(String),
@@ -856,7 +861,7 @@ impl Pocket {
     /// Очистка законченной речи (24 кГц -> DPDFNet на 48 кГц).
     /// Один поток: на большем маленькая сеть только ждёт (замер teratts).
     pub fn clean(&mut self, x: &[f32]) -> CleanOutcome {
-        use crate::denoise::{Denoiser, ATTENUATION_LIMIT_DB, MODEL_FILE, N, RATE};
+        use crate::denoise::{resolve, DenoiseResolution, Denoiser, ATTENUATION_LIMIT_DB, N, RATE};
         if !self.denoise_on {
             return CleanOutcome::Off;
         }
@@ -871,10 +876,20 @@ impl Pocket {
             return CleanOutcome::Skipped("пустой PCM — нечего чистить".into());
         }
         if self.denoiser.is_none() {
-            let path = self.dir.join(MODEL_FILE);
-            if !path.exists() {
-                return CleanOutcome::ModelMissing;
-            }
+            // BUG-DENOISE.1: единый контракт — shared `<parent>/denoiser/...`,
+            // затем legacy в каталоге ВЫБРАННОЙ модели. Повреждённый/невалидный
+            // общий файл — LoadFailed, без переключения на legacy.
+            let path = match resolve(&self.dir) {
+                DenoiseResolution::Found { path, .. } => path,
+                DenoiseResolution::Missing(_) => return CleanOutcome::ModelMissing,
+                DenoiseResolution::Invalid { path, reason, .. } => {
+                    self.denoiser_failed = true;
+                    return CleanOutcome::LoadFailed(format!(
+                        "денойзер {}: {reason}",
+                        path.display()
+                    ));
+                }
+            };
             match Denoiser::load(&path, 1) {
                 Ok(d) => self.denoiser = Some(d),
                 Err(e) => {
