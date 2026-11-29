@@ -274,6 +274,10 @@ pub struct SrtOutcome {
     /// Пик длины буфера ОДНОЙ реплики (сэмплы): подтверждение соблюдения
     /// `max_cue_pcm_samples` (SRT.9A — проверка до накопления).
     pub max_cue_pcm_len: usize,
+    /// BUG-DENOISE: фактический учёт DPDFNet по чанкам (тот же DenoiseReport,
+    /// что и в TXT-пути; раньше статистика из результата пула отбрасывалась и
+    /// SRT-журнал вообще не сообщал о состоянии очистки).
+    pub denoise_report: crate::pipeline::DenoiseReport,
 }
 
 /// Сборщик реплик: замыкание приёмника пула. Собирает PCM чанков реплики
@@ -672,6 +676,7 @@ where
         max_buffered: summary.max_buffered,
         max_buffered_bytes: summary.max_buffered_bytes,
         max_cue_pcm_len,
+        denoise_report: summary.denoise,
     })
 }
 
@@ -705,6 +710,8 @@ pub fn write_srt_timing_log(
         outcome.cues_total,
         outcome.total_chunks
     )?;
+    // BUG-DENOISE: фактическое состояние очистки — как в шапке чанк-лога TXT
+    writeln!(f, "Денойз: {}", outcome.denoise_report.summary())?;
     for d in &outcome.timing_rows {
         writeln!(
             f,
@@ -946,6 +953,66 @@ mod tests {
             "старт второй {start2_ms} мс"
         );
         assert!(out.exists());
+    }
+
+    /// BUG-DENOISE: SrtOutcome обязан нести фактический учёт очистки из
+    /// результата пула (раньше статистика отбрасывалась — SRT-журнал вообще
+    /// не сообщал о состоянии денойза). Мок с Applied+Skipped, лог таймингов
+    /// содержит сводку.
+    #[test]
+    fn srt_outcome_carries_denoise_report_to_log() {
+        struct MixWorker;
+        impl ChunkWorker for MixWorker {
+            fn process(&mut self, task: &Task) -> Result<ChunkAudio> {
+                let len = 24_000;
+                let pcm: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.01).sin() * 0.5).collect();
+                let denoise = if task.index.is_multiple_of(2) {
+                    DenoiseChunkStatus::Applied
+                } else {
+                    DenoiseChunkStatus::Skipped("пустой PCM — нечего чистить".into())
+                };
+                Ok(ChunkAudio {
+                    speech: pcm,
+                    pause_s: None,
+                    denoise,
+                })
+            }
+        }
+        let st = load_st();
+        let cancel = AtomicBool::new(false);
+        let out = temp_wav("denoiserpt");
+        let sink = make_sink(&out, 24_000, OutputFormat::Wav, "", None).unwrap();
+        let srt = "1\n00:00:00,500 --> 00:00:05,000\nПервая реплика озвучки.\n\n2\n00:00:05,500 --> 00:00:10,000\nВторая реплика озвучки тоже.\n";
+        let r = synthesize_srt_stream(
+            srt,
+            &std_opts(),
+            &SrtOptions::default(),
+            2,
+            sink,
+            st.as_ref(),
+            |_d, _t| {},
+            &cancel,
+            &|_| {},
+            |_, _| Ok(MixWorker),
+        )
+        .unwrap();
+        assert_eq!(r.status, RunStatus::Completed);
+        assert_eq!(r.denoise_report.applied, 1, "чётные чанки — Applied");
+        assert_eq!(r.denoise_report.skipped, 1, "нечётные — Skipped");
+        assert_eq!(
+            r.denoise_report.first_skip.as_deref(),
+            Some("пустой PCM — нечего чистить")
+        );
+        // сводка видна пользователю в журнале GUI и в логе таймингов
+        assert_eq!(
+            r.denoise_report.summary(),
+            "применён к 1 чанк(ам); пропущено без очистки: 1 \
+             (первая: пустой PCM — нечего чистить)"
+        );
+        let log = write_srt_timing_log(&out, "s.srt", &r).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("Денойз: применён к 1 чанк(ам)"), "{text}");
+        assert!(text.contains("пропущено без очистки: 1"), "{text}");
     }
 
     #[test]

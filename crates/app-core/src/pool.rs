@@ -55,6 +55,9 @@ pub enum DenoiseChunkStatus {
     Off,
     Missing,
     Failed(String),
+    /// BUG-DENOISE: объективный пропуск без инференса (пустой PCM или буфер
+    /// короче окна сети) — не Off и не Applied; причина — для журнала.
+    Skipped(String),
 }
 
 /// Воркер: владеет движком и параметрами задания (одинаковыми для всех
@@ -390,6 +393,12 @@ where
                             denoise.first_error = Some(e.clone());
                         }
                     }
+                    DenoiseChunkStatus::Skipped(r) => {
+                        denoise.skipped += 1;
+                        if denoise.first_skip.is_none() {
+                            denoise.first_skip = Some(r.clone());
+                        }
+                    }
                 }
                 buffered_bytes += audio.speech.len() * std::mem::size_of::<f32>();
                 buffer.insert(index, (worker_id, audio, ms));
@@ -531,6 +540,54 @@ mod tests {
 
     fn no_cancel() -> std::sync::atomic::AtomicBool {
         AtomicBool::new(false)
+    }
+
+    /// BUG-DENOISE: мок-воркер со смешанными статусами очистки — проверка
+    /// агрегации JobSummary.denoise по КАЖДОЙ категории (applied/off/
+    /// missing/failed/skipped + первые причина/ошибка).
+    struct DenoiseMixMock;
+    impl ChunkWorker for DenoiseMixMock {
+        fn process(&mut self, task: &Task) -> Result<ChunkAudio> {
+            let denoise = match task.index % 5 {
+                0 => DenoiseChunkStatus::Applied,
+                1 => DenoiseChunkStatus::Off,
+                2 => DenoiseChunkStatus::Missing,
+                3 => DenoiseChunkStatus::Failed("инференс упал".into()),
+                _ => DenoiseChunkStatus::Skipped("пустой PCM — нечего чистить".into()),
+            };
+            Ok(ChunkAudio {
+                speech: vec![task.index as f32],
+                pause_s: task.pause_s,
+                denoise,
+            })
+        }
+    }
+
+    #[test]
+    fn denoise_report_aggregates_all_statuses() {
+        let cfg = PoolConfig::default();
+        let summary = run_job(
+            &cfg,
+            tasks(5),
+            |_, _| Ok(DenoiseMixMock),
+            |_, _, _| Ok(()),
+            &no_cancel(),
+            SeedPolicy::Fixed(42),
+        )
+        .unwrap();
+        let d = &summary.denoise;
+        assert_eq!(d.applied, 1, "индексы 0,5,.. — Applied");
+        assert_eq!(d.off, 1);
+        assert_eq!(d.missing, 1);
+        assert_eq!(d.failed, 1);
+        assert_eq!(d.skipped, 1);
+        assert_eq!(d.first_error.as_deref(), Some("инференс упал"));
+        assert_eq!(d.first_skip.as_deref(), Some("пустой PCM — нечего чистить"));
+        let s = d.summary();
+        // сбой приоритетен, но применения и пропуски не теряются
+        assert!(s.contains("применён к 1 чанк(ам)"), "{s}");
+        assert!(s.contains("сбои: 1"), "{s}");
+        assert!(s.contains("пропущено без очистки: 1"), "{s}");
     }
 
     #[test]

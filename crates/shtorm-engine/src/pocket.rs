@@ -699,9 +699,9 @@ pub fn is_pocket_dir(dir: &str) -> bool {
     Path::new(dir).join("flow_lm_main.onnx").exists()
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum CleanOutcome {
-    /// Очищенное аудио (48 кГц).
+    /// Очищенное аудио (48 кГц) — сеть РЕАЛЬНО выполнялась (инференс прошёл).
     Applied(Vec<f32>),
     /// Очистка не включена для этого экземпляра.
     Off,
@@ -711,6 +711,11 @@ pub enum CleanOutcome {
     LoadFailed(String),
     /// Инференс упал.
     RunFailed(String),
+    /// Объективно пропущено без инференса (пустой PCM или буфер короче
+    /// окна сети): вход не менялся, сеть не вызывалась — BUG-DENOISE:
+    /// раньше пустой буфер возвращал Off («выключено пользователем»),
+    /// а короткий — Applied («реально применено») без запуска сети.
+    Skipped(String),
 }
 
 impl Pocket {
@@ -851,7 +856,7 @@ impl Pocket {
     /// Очистка законченной речи (24 кГц -> DPDFNet на 48 кГц).
     /// Один поток: на большем маленькая сеть только ждёт (замер teratts).
     pub fn clean(&mut self, x: &[f32]) -> CleanOutcome {
-        use crate::denoise::{Denoiser, ATTENUATION_LIMIT_DB, MODEL_FILE, RATE};
+        use crate::denoise::{Denoiser, ATTENUATION_LIMIT_DB, MODEL_FILE, N, RATE};
         if !self.denoise_on {
             return CleanOutcome::Off;
         }
@@ -861,7 +866,9 @@ impl Pocket {
             );
         }
         if x.is_empty() {
-            return CleanOutcome::Off;
+            // BUG-DENOISE: пустой буфер — объективный пропуск (нечего чистить),
+            // а не «выключено пользователем» (Off).
+            return CleanOutcome::Skipped("пустой PCM — нечего чистить".into());
         }
         if self.denoiser.is_none() {
             let path = self.dir.join(MODEL_FILE);
@@ -878,6 +885,15 @@ impl Pocket {
         }
         let t = std::time::Instant::now();
         let up = resample(x, POCKET_RATE, RATE);
+        // BUG-DENOISE: буфер короче окна STFT (N сэмплов на 48 кГц) сеть не
+        // обрабатывает вообще (Denoiser::run возвращает вход без инференса) —
+        // честный статус «пропущено», а не «реально применено». Алгоритм
+        // денойза не меняется; условие зеркально внутренней проверке run().
+        if up.len() < N {
+            return CleanOutcome::Skipped(format!(
+                "буфер короче окна сети ({N} сэмплов на {RATE} Гц) — инференс не выполнялся"
+            ));
+        }
         match self
             .denoiser
             .as_mut()

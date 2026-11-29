@@ -131,6 +131,7 @@ impl ChunkWorker for RealWorker {
                 shtorm_engine::CleanOutcome::Off => DenoiseChunkStatus::Off,
                 shtorm_engine::CleanOutcome::LoadFailed(e)
                 | shtorm_engine::CleanOutcome::RunFailed(e) => DenoiseChunkStatus::Failed(e),
+                shtorm_engine::CleanOutcome::Skipped(reason) => DenoiseChunkStatus::Skipped(reason),
             }
         } else {
             DenoiseChunkStatus::Off

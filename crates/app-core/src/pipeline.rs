@@ -85,7 +85,9 @@ pub struct PipelineOutcome {
 }
 
 /// Учёт очистки по факту применения (A4): Applied — только успешный
-/// инференс; ошибки загрузки/инференса считаются отдельно.
+/// инференс; ошибки загрузки/инференса считаются отдельно; BUG-DENOISE
+/// добавлен Skipped — объективный пропуск без инференса (пустой PCM или
+/// буфер короче окна сети): не Off («выключено пользователем») и не Applied.
 #[derive(Debug, Default, Clone)]
 pub struct DenoiseReport {
     pub applied: usize,
@@ -93,6 +95,9 @@ pub struct DenoiseReport {
     pub missing: usize,
     pub failed: usize,
     pub first_error: Option<String>,
+    /// Чанки, объективно пропущенные без инференса (пустой/короткий PCM).
+    pub skipped: usize,
+    pub first_skip: Option<String>,
 }
 
 /// Денойз в параллельном пути: если очистка запрошена, но файла модели нет,
@@ -114,15 +119,37 @@ pub fn resolve_denoise(requested: bool, model_file_exists: bool) -> bool {
 }
 
 impl DenoiseReport {
-    /// Человекочитаемая сводка для лога/CLI.
+    /// Человекочитаемая сводка для лога/CLI. Таксономия BUG-DENOISE:
+    /// «выключен» — только когда очистка реально отключена (все чанки Off);
+    /// пропущенные без инференса чанки не смешиваются ни с Off, ни с Applied.
     pub fn summary(&self) -> String {
+        // частичное применение с пропусками указывается во всех ветках, где
+        // оно возможно
+        let tail = if self.skipped > 0 {
+            format!(
+                "; пропущено без очистки: {} (первая: {})",
+                self.skipped,
+                self.first_skip.as_deref().unwrap_or("?")
+            )
+        } else {
+            String::new()
+        };
         match (&self.first_error, self.missing) {
             (Some(e), _) => format!(
-                "применён к {} чанк(ам); сбои: {} (первая: {})",
-                self.applied, self.failed, e
+                "применён к {} чанк(ам); сбои: {} (первая: {e}){tail}",
+                self.applied, self.failed
             ),
-            (None, m) if m > 0 => format!("модель отсутствует ({m} чанк(ов) без очистки)"),
-            (None, _) if self.applied > 0 => format!("применён к {} чанк(ам)", self.applied),
+            (None, m) if m > 0 => format!(
+                "модель dpdfnet2_48khz_hr.onnx отсутствует ({m} чанк(ов) без очистки){tail}"
+            ),
+            (None, _) if self.applied > 0 => {
+                format!("применён к {} чанк(ам){tail}", self.applied)
+            }
+            (None, _) if self.skipped > 0 => format!(
+                "не применён; пропущено без очистки: {} (первая: {})",
+                self.skipped,
+                self.first_skip.as_deref().unwrap_or("?")
+            ),
             (None, _) => "выключен".into(),
         }
     }
@@ -334,12 +361,16 @@ mod denoise_tests {
             ..Default::default()
         };
         assert_eq!(r.summary(), "применён к 3 чанк(ам)");
-        // модель отсутствует
+        // модель отсутствует (BUG-DENOISE: сводка называет файл, чтобы
+        // состояние можно было устранить действием)
         let r = DenoiseReport {
             missing: 2,
             ..Default::default()
         };
-        assert_eq!(r.summary(), "модель отсутствует (2 чанк(ов) без очистки)");
+        assert_eq!(
+            r.summary(),
+            "модель dpdfnet2_48khz_hr.onnx отсутствует (2 чанк(ов) без очистки)"
+        );
         // сбой: текст первой ошибки приоритетен
         let r = DenoiseReport {
             applied: 1,
@@ -350,6 +381,113 @@ mod denoise_tests {
         assert!(r.summary().contains("сбои: 2") && r.summary().contains("нет DLL"));
         // выключен
         assert_eq!(DenoiseReport::default().summary(), "выключен");
+    }
+
+    /// BUG-DENOISE: таксономия сводки. «выключен» — только при реально
+    /// отключённой очистке (off>0); пропуски без инференса не маскируются
+    /// ни под Off, ни под Applied, частичное применение показывается
+    /// честно (применённые + пропущенные).
+    #[test]
+    fn report_summary_skipped_and_partial_semantics() {
+        // только пропуски (без применений): НЕ «выключен»
+        let r = DenoiseReport {
+            skipped: 2,
+            first_skip: Some("пустой PCM — нечего чистить".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.summary(),
+            "не применён; пропущено без очистки: 2 (первая: пустой PCM — нечего чистить)"
+        );
+        // частичное применение: применённые + пропущенные в одной строке
+        let r = DenoiseReport {
+            applied: 2,
+            skipped: 1,
+            first_skip: Some("буфер короче окна сети".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.summary(),
+            "применён к 2 чанк(ам); пропущено без очистки: 1 (первая: буфер короче окна сети)"
+        );
+        // пропуски при отсутствующей модели не теряются
+        let r = DenoiseReport {
+            missing: 2,
+            skipped: 1,
+            first_skip: Some("пустой PCM".into()),
+            ..Default::default()
+        };
+        let s = r.summary();
+        assert!(s.contains("отсутствует (2 чанк(ов) без очистки)"), "{s}");
+        assert!(s.contains("пропущено без очистки: 1"), "{s}");
+        // реально выключенная очистка остаётся «выключен»
+        let r = DenoiseReport {
+            off: 5,
+            ..Default::default()
+        };
+        assert_eq!(r.summary(), "выключен");
+    }
+
+    /// BUG-DENOISE: строка чанк-лога не фальсифицирует Off при отсутствии
+    /// данных пула о чанке («нет данных»), наличие данных печатается как
+    /// раньше (Debug-форма статуса).
+    #[test]
+    fn chunk_log_row_without_timing_is_not_off() {
+        let out = StreamOutcome {
+            status: RunStatus::Completed,
+            path: None,
+            partial_path: std::env::temp_dir().join("denoise_row_log_partial.wav"),
+            workers: 1,
+            base_seed: 42,
+            max_buffered: 0,
+            max_buffered_bytes: 0,
+            chunks_done: 2,
+            total_chunks: 2,
+            sample_rate: 24_000,
+            speech_samples: 0,
+            pause_samples: 0,
+            denoise_report: DenoiseReport::default(),
+            chunks: vec![
+                ChunkLogRow {
+                    index: 0,
+                    text: "первый".into(),
+                    worker_id: Some(0),
+                    ms: Some(10),
+                    denoise: Some(DenoiseChunkStatus::Applied),
+                    speech_samples: 240,
+                    pause_s: None,
+                },
+                ChunkLogRow {
+                    index: 1,
+                    text: "второй".into(),
+                    worker_id: None,
+                    ms: None,
+                    denoise: None, // данных пула нет — не Off
+                    speech_samples: 0,
+                    pause_s: None,
+                },
+            ],
+            plan_notes: Vec::new(),
+        };
+        let path = std::env::temp_dir().join(format!(
+            "denoise_row_log_{}_{}.txt",
+            std::process::id(),
+            line!()
+        ));
+        let res = write_chunk_log(
+            &path,
+            &out,
+            &ChunkLogMeta {
+                device: "cpu".into(),
+                format: "wav".into(),
+                preset: "-".into(),
+            },
+        );
+        assert!(res.is_ok(), "{res:#?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("денойз Applied"), "{text}");
+        assert!(text.contains("денойз нет данных"), "{text}");
+        assert!(!text.contains("денойз Off"), "{text}");
     }
 }
 
@@ -516,7 +654,10 @@ pub struct ChunkLogRow {
     pub text: String,
     pub worker_id: Option<usize>,
     pub ms: Option<u128>,
-    pub denoise: DenoiseChunkStatus,
+    /// BUG-DENOISE: статус очистки чанка — Option: None означает «данные
+    /// пула по чанку отсутствуют» (журнал пишет «нет данных», НЕ Off —
+    /// Off зарезервирован за реально выключенной пользователем очисткой).
+    pub denoise: Option<DenoiseChunkStatus>,
     pub speech_samples: usize,
     pub pause_s: Option<f32>,
 }
@@ -576,9 +717,14 @@ pub fn write_chunk_log(
     }
     for c in &o.chunks {
         writeln!(w, "[{}] {}", c.index + 1, c.text)?;
+        // BUG-DENOISE: отсутствующие данные пула — «нет данных», не Off
+        let denoise_label = match &c.denoise {
+            Some(d) => format!("{d:?}"),
+            None => "нет данных".into(),
+        };
         writeln!(
             w,
-            "    -> воркер {}; {:.2} с генерации; речь {:.2} с; пауза {}; денойз {:?}",
+            "    -> воркер {}; {:.2} с генерации; речь {:.2} с; пауза {}; денойз {denoise_label}",
             c.worker_id
                 .map(|w| (w + 1).to_string())
                 .unwrap_or_else(|| "?".into()),
@@ -586,8 +732,7 @@ pub fn write_chunk_log(
             c.speech_samples as f64 / o.sample_rate as f64,
             c.pause_s
                 .map(|p| format!("{p:.2} с"))
-                .unwrap_or_else(|| "нет (конец файла)".into()),
-            c.denoise
+                .unwrap_or_else(|| "нет (конец файла)".into())
         )?;
     }
     Ok(())
@@ -929,10 +1074,7 @@ where
                 text: text.clone(),
                 worker_id: t.as_ref().map(|t| t.worker_id),
                 ms: t.as_ref().map(|t| t.ms),
-                denoise: t
-                    .as_ref()
-                    .map(|t| t.denoise.clone())
-                    .unwrap_or(DenoiseChunkStatus::Off),
+                denoise: t.as_ref().map(|t| t.denoise.clone()),
                 speech_samples: t.as_ref().map(|t| t.samples).unwrap_or(0),
                 pause_s: tasks[i].pause_s,
             }
