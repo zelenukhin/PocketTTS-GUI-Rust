@@ -584,9 +584,15 @@ mod tests {
         assert_eq!(d.first_error.as_deref(), Some("инференс упал"));
         assert_eq!(d.first_skip.as_deref(), Some("пустой PCM — нечего чистить"));
         let s = d.summary();
-        // сбой приоритетен, но применения и пропуски не теряются
+        // P1 ревью №1: в смешанной сводке видны ВСЕ категории, включая
+        // Missing и Off (раньше они терялись при наличии applied/сбоев)
         assert!(s.contains("применён к 1 чанк(ам)"), "{s}");
-        assert!(s.contains("сбои: 1"), "{s}");
+        assert!(s.contains("выключен для 1 чанк(ов)"), "{s}");
+        assert!(
+            s.contains("модель dpdfnet2_48khz_hr.onnx отсутствует для 1 чанк(ов)"),
+            "{s}"
+        );
+        assert!(s.contains("сбои: 1 (первая: инференс упал)"), "{s}");
         assert!(s.contains("пропущено без очистки: 1"), "{s}");
     }
 

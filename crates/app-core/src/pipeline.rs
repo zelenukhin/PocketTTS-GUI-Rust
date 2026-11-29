@@ -119,39 +119,62 @@ pub fn resolve_denoise(requested: bool, model_file_exists: bool) -> bool {
 }
 
 impl DenoiseReport {
-    /// Человекочитаемая сводка для лога/CLI. Таксономия BUG-DENOISE:
-    /// «выключен» — только когда очистка реально отключена (все чанки Off);
-    /// пропущенные без инференса чанки не смешиваются ни с Off, ни с Applied.
+    /// Человекочитаемая сводка для лога/CLI. Таксономия BUG-DENOISE
+    /// (P1 ревью №1): показываются ВСЕ ненулевые категории с причинами;
+    /// «выключен» — только когда очистка реально отключена (off>0 и других
+    /// статусов нет); пустой отчёт (нет ни одного обработанного чанка) —
+    /// «нет данных», а не Off. Привычные строки чистых состояний
+    /// (выключен / применён к N / модель отсутствует) сохранены.
     pub fn summary(&self) -> String {
-        // частичное применение с пропусками указывается во всех ветках, где
-        // оно возможно
-        let tail = if self.skipped > 0 {
-            format!(
-                "; пропущено без очистки: {} (первая: {})",
-                self.skipped,
-                self.first_skip.as_deref().unwrap_or("?")
-            )
-        } else {
-            String::new()
-        };
-        match (&self.first_error, self.missing) {
-            (Some(e), _) => format!(
-                "применён к {} чанк(ам); сбои: {} (первая: {e}){tail}",
-                self.applied, self.failed
-            ),
-            (None, m) if m > 0 => format!(
-                "модель dpdfnet2_48khz_hr.onnx отсутствует ({m} чанк(ов) без очистки){tail}"
-            ),
-            (None, _) if self.applied > 0 => {
-                format!("применён к {} чанк(ам){tail}", self.applied)
-            }
-            (None, _) if self.skipped > 0 => format!(
-                "не применён; пропущено без очистки: {} (первая: {})",
-                self.skipped,
-                self.first_skip.as_deref().unwrap_or("?")
-            ),
-            (None, _) => "выключен".into(),
+        let total = self.applied + self.off + self.missing + self.failed + self.skipped;
+        if total == 0 {
+            // ни одного чанка с известным статусом — диагностических данных
+            // нет; Off здесь означал бы «выключено пользователем» — неверно
+            return "нет данных (нет обработанных чанков)".into();
         }
+        // чистые состояния — привычные формулировки
+        if self.off == total {
+            return "выключен".into();
+        }
+        if self.applied == total {
+            return format!("применён к {} чанк(ам)", self.applied);
+        }
+        if self.missing == total {
+            return format!(
+                "модель dpdfnet2_48khz_hr.onnx отсутствует ({} чанк(ов) без очистки)",
+                self.missing
+            );
+        }
+        // смешанные состояния: каждое ненулевое слагаемое видно, причины
+        // сбоев/пропусков — при первом появлении
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if self.applied > 0 {
+            parts.push(format!("применён к {} чанк(ам)", self.applied));
+        }
+        if self.off > 0 {
+            parts.push(format!("выключен для {} чанк(ов)", self.off));
+        }
+        if self.missing > 0 {
+            parts.push(format!(
+                "модель dpdfnet2_48khz_hr.onnx отсутствует для {} чанк(ов)",
+                self.missing
+            ));
+        }
+        if self.failed > 0 {
+            let mut s = format!("сбои: {}", self.failed);
+            if let Some(e) = &self.first_error {
+                s.push_str(&format!(" (первая: {e})"));
+            }
+            parts.push(s);
+        }
+        if self.skipped > 0 {
+            let mut s = format!("пропущено без очистки: {}", self.skipped);
+            if let Some(r) = &self.first_skip {
+                s.push_str(&format!(" (первая: {r})"));
+            }
+            parts.push(s);
+        }
+        parts.join("; ")
     }
 }
 
@@ -378,18 +401,31 @@ mod denoise_tests {
             first_error: Some("нет DLL".into()),
             ..Default::default()
         };
-        assert!(r.summary().contains("сбои: 2") && r.summary().contains("нет DLL"));
-        // выключен
-        assert_eq!(DenoiseReport::default().summary(), "выключен");
+        let s = r.summary();
+        assert!(
+            s.contains("применён к 1 чанк(ам)") && s.contains("сбои: 2") && s.contains("нет DLL"),
+            "{s}"
+        );
+        // BUG-DENOISE P1 ревью №1: пустой отчёт — «нет данных», НЕ Off
+        assert_eq!(
+            DenoiseReport::default().summary(),
+            "нет данных (нет обработанных чанков)"
+        );
+        // реальное отключение пользователем (все чанки Off) — «выключен»
+        let r = DenoiseReport {
+            off: 5,
+            ..Default::default()
+        };
+        assert_eq!(r.summary(), "выключен");
     }
 
-    /// BUG-DENOISE: таксономия сводки. «выключен» — только при реально
-    /// отключённой очистке (off>0); пропуски без инференса не маскируются
-    /// ни под Off, ни под Applied, частичное применение показывается
-    /// честно (применённые + пропущенные).
+    /// BUG-DENOISE (P1 ревью №1): таксономия сводки без потери категорий.
+    /// Показываются ВСЕ ненулевые статусы: Applied+Missing не скрывает
+    /// Applied, Failed+Missing — Missing, Off+Applied — Off; причины
+    /// сбоев/пропусков выводятся; пустой отчёт = «нет данных», а не Off.
     #[test]
-    fn report_summary_skipped_and_partial_semantics() {
-        // только пропуски (без применений): НЕ «выключен»
+    fn report_summary_never_hides_categories() {
+        // только пропуски (без применений): НЕ «выключен», причина видна
         let r = DenoiseReport {
             skipped: 2,
             first_skip: Some("пустой PCM — нечего чистить".into()),
@@ -397,7 +433,7 @@ mod denoise_tests {
         };
         assert_eq!(
             r.summary(),
-            "не применён; пропущено без очистки: 2 (первая: пустой PCM — нечего чистить)"
+            "пропущено без очистки: 2 (первая: пустой PCM — нечего чистить)"
         );
         // частичное применение: применённые + пропущенные в одной строке
         let r = DenoiseReport {
@@ -410,6 +446,38 @@ mod denoise_tests {
             r.summary(),
             "применён к 2 чанк(ам); пропущено без очистки: 1 (первая: буфер короче окна сети)"
         );
+        // Applied + Missing: применение НЕ скрывается отсутствием модели
+        let r = DenoiseReport {
+            applied: 2,
+            missing: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.summary(),
+            "применён к 2 чанк(ам); модель dpdfnet2_48khz_hr.onnx отсутствует для 1 чанк(ов)"
+        );
+        // Failed + Missing: отсутствие модели не маскируется сбоями
+        let r = DenoiseReport {
+            missing: 1,
+            failed: 1,
+            first_error: Some("инференс упал".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.summary(),
+            "модель dpdfnet2_48khz_hr.onnx отсутствует для 1 чанк(ов); \
+             сбои: 1 (первая: инференс упал)"
+        );
+        // Off + Applied: выключенные чанки видны рядом с применёнными
+        let r = DenoiseReport {
+            applied: 3,
+            off: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.summary(),
+            "применён к 3 чанк(ам); выключен для 2 чанк(ов)"
+        );
         // пропуски при отсутствующей модели не теряются
         let r = DenoiseReport {
             missing: 2,
@@ -418,8 +486,31 @@ mod denoise_tests {
             ..Default::default()
         };
         let s = r.summary();
-        assert!(s.contains("отсутствует (2 чанк(ов) без очистки)"), "{s}");
+        assert!(
+            s.contains("отсутствует для 2 чанк(ов)"),
+            "missing в смешанной сводке: {s}"
+        );
         assert!(s.contains("пропущено без очистки: 1"), "{s}");
+        // все пять категорий одновременно: каждая присутствует
+        let r = DenoiseReport {
+            applied: 1,
+            off: 1,
+            missing: 1,
+            failed: 1,
+            first_error: Some("нет DLL".into()),
+            skipped: 1,
+            first_skip: Some("пустой PCM".into()),
+        };
+        let s = r.summary();
+        for needle in [
+            "применён к 1 чанк(ам)",
+            "выключен для 1 чанк(ов)",
+            "отсутствует для 1 чанк(ов)",
+            "сбои: 1 (первая: нет DLL)",
+            "пропущено без очистки: 1 (первая: пустой PCM)",
+        ] {
+            assert!(s.contains(needle), "«{needle}» отсутствует в сводке: {s}");
+        }
         // реально выключенная очистка остаётся «выключен»
         let r = DenoiseReport {
             off: 5,
