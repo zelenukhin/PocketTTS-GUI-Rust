@@ -38,6 +38,21 @@ GUI для Pocket-TTS на Rust; репозиторий —
   BPE-токенизатор на чистом Rust, stateful-графы, EOS/анти-повторы,
   `Device::{Cpu, Cuda}`; `denoise.rs` — DPDFNet; `dsp.rs` — trim/fade).
   Файлы: `src/pocket.rs` (ядро), `src/denoise.rs`, `src/dsp.rs`.
+  **Контракт денойза (BUG-DENOISE, постоянный)**: модель
+  `dpdfnet2_48khz_hr.onnx` ищется В КАТАЛОГЕ МОДЕЛИ (рядом с графами
+  Pocket; в комплект по умолчанию не входит — кладёт пользователь,
+  источник Ceva-IP/DPDFNet, Apache-2.0; `build-portable.ps1` копирует её
+  ОПЦИОНАЛЬНО, если файл есть в каталоге модели источника). Управление —
+  только `PipelineOptions.denoise → Pocket.denoise_on` НА ЭКЗЕМПЛЯР
+  (глобальных флагов нет). Таксономия статусов: `Off` — очистка выключена
+  пользователем; `Applied` — инференс РЕАЛЬНО прошёл; `Missing` — файла
+  модели нет; `Failed` — сбой загрузки/инференса; `Skipped` — объективный
+  пропуск без инференса (пустой PCM / буфер короче окна сети N=960 на
+  48 кГц). Запрещено: Off для неизвестного статуса, Applied без
+  инференса, подмена Missing/Failed. Сводка `DenoiseReport` показывает
+  факт, включая частичное применение; `SrtOutcome` обязан нести
+  `denoise_report`; GUI предупреждает о невыполнимой очистке ДО старта
+  синтеза (файл/каталог/источник).
 - `crates/text-processing` — `chunking.rs` (порт `chunk_text`+
   `annotate_soft_breaks`+`terminate_bare_chunks`, golden 96 кейсов),
   `char_rules.rs` (порт `apply_char_rules`, golden 314), `pauses.rs`

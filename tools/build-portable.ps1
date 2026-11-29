@@ -395,6 +395,20 @@ if (-not $SkipModels) {
                 Copy-Verified (Join-Path $modelsRoot "$m\$f") (Join-Path $dest "models\$m\$f") -HardLink
             }
         }
+        # BUG-DENOISE: модель очистки DPDFNet — ОПЦИОНАЛЬНА и НЕ входит в
+        # required-список (приложение строит без неё; очистка тогда честно
+        # сообщает «модель отсутствует»). Раньше файл вообще не копировался
+        # даже при наличии в каталоге модели источника — денойз не мог
+        # попасть ни в один комплект. Копируется туда, где приложение его
+        # ищет: models\<model>\dpdfnet2_48khz_hr.onnx.
+        $denoiserName = "dpdfnet2_48khz_hr.onnx"
+        $denoiserSrc = Join-Path $modelsRoot "$m\$denoiserName"
+        if (Test-Path -LiteralPath $denoiserSrc -PathType Leaf) {
+            Copy-Verified $denoiserSrc (Join-Path $dest "models\$m\$denoiserName") -HardLink
+            Write-Host "Denoiser $m : bundled"
+        } else {
+            Write-Host "Denoiser $m : not found in source model dir — not bundled (denoise will report missing model)"
+        }
     }
 } else {
     Write-Utf8NoBom (Join-Path $dest "models\README-MISSING.txt") @"
@@ -565,8 +579,13 @@ Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object { $_.FullName -ne
 $modelEntries = @()
 if (-not $SkipModels) {
     foreach ($m in @("ru-v2-fast", "ru-v2-slow")) {
-        foreach ($f in ($modelFiles + @("runtime.json"))) {
+        # BUG-DENOISE: dpdfnet2_48khz_hr.onnx попадает в манифест ТОЛЬКО если
+        # реально скопирован (файл опционален; отсутствие — штатное состояние)
+        foreach ($f in ($modelFiles + @("runtime.json", "dpdfnet2_48khz_hr.onnx"))) {
             $p = Join-Path $dest "models\$m\$f"
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+                continue
+            }
             $i = Get-Item -LiteralPath $p
             $modelEntries += [ordered]@{
                 name = "$m/$f"

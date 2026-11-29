@@ -46,6 +46,8 @@ Layout:
                                        modes, quantized versions do not exist)
                                        runtime.json in each model directory
                                        holds the Standard-mode char_rules.
+                                       Optional denoiser model:
+                                       dpdfnet2_48khz_hr.onnx (see below).
   onnxruntime/cpu/onnxruntime.dll       CPU ONNX Runtime 1.23.2
   onnxruntime/cuda/                     CUDA ONNX Runtime + providers + CUDA/cuDNN DLLs
   ffmpeg/ffmpeg.exe                     MP3/Opus encoder (GPLv3 build)
@@ -77,6 +79,18 @@ Important:
     copies) — the GUI warns about this combination and never switches the
     selection automatically. Missing INT8 files is an explicit error; there is
     no silent fallback to FP32.
+  * Denoise (DPDFNet): the "Очистка звука (DPDFNet)" checkbox applies the
+    Ceva DPDFNet speech-enhancement network to the finished speech. The model
+    file is OPTIONAL and NOT included: place dpdfnet2_48khz_hr.onnx (from
+    huggingface.co/Ceva-IP/DPDFNet, file onnx/dpdfnet2_48khz_hr.onnx, ~10 MB,
+    Apache-2.0) into the SAME model directory as the Pocket graphs, e.g.
+    models/ru-v2-slow/dpdfnet2_48khz_hr.onnx. Restart the application after
+    adding it. Without the file the synthesis still completes, but every
+    chunk is reported as "модель отсутствует" and the output is bit-identical
+    to denoise OFF; the GUI warns about this BEFORE synthesis starts. The
+    denoiser session always runs on the CPU EP (also in CUDA mode) — this is
+    intentional (faster than GPU for this small network) and happens lazily
+    on the first chunk.
   * SRT alignment (SRT EXEs): "Максимальное ускорение" (max tempo, x1.1..x3.0,
     default x2.0) limits how much an overlong cue may be compressed;
     "Минимальная пауза" (0..500 ms) keeps a gap to the next cue when borrowing

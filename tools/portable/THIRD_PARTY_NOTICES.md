@@ -69,6 +69,16 @@ these model weights without explicit permission from their author. If you do
 not have redistribution rights, remove the `models/` directory and place your
 own licensed models there. See `LICENSES/MODEL-NOTICE.txt`.
 
+## DPDFNet speech-enhancement model (optional denoiser)
+
+File (optional, only if provided in the source model directory at build
+time): `models/ru-v2-fast/dpdfnet2_48khz_hr.onnx`,
+`models/ru-v2-slow/dpdfnet2_48khz_hr.onnx`.
+Source: https://huggingface.co/Ceva-IP/DPDFNet (`onnx/dpdfnet2_48khz_hr.onnx`).
+License: Apache-2.0 (Ceva). The file is NOT bundled by default; the build
+script copies it from your own model directory when present. It powers the
+optional "Очистка звука (DPDFNet)" feature only.
+
 ## Voice reference
 
 `voice/reference.wav` is user-supplied. The portable build does not claim a
