@@ -38,6 +38,28 @@ GUI для Pocket-TTS на Rust; репозиторий —
   BPE-токенизатор на чистом Rust, stateful-графы, EOS/анти-повторы,
   `Device::{Cpu, Cuda}`; `denoise.rs` — DPDFNet; `dsp.rs` — trim/fade).
   Файлы: `src/pocket.rs` (ядро), `src/denoise.rs`, `src/dsp.rs`.
+  **Контракт денойза (BUG-DENOISE, постоянный)**: модель
+  `dpdfnet2_48khz_hr.onnx` ищется В КАТАЛОГЕ МОДЕЛИ (рядом с графами
+  Pocket). Стандартный полноценный portable-комплект ОБЯЗАН содержать
+  официальный файл (Ceva-IP/DPDFNet, Apache-2.0, SHA256
+  `7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B`,
+  10 493 337 Б) для Fast и Slow: `build-portable.ps1` проверяет хеш и
+  ОСТАНАВЛИВАЕТ сборку без файла; полный текст Apache-2.0 и атрибуция
+  входят в комплект (`LICENSES/DPDFNet-Apache-2.0.txt`,
+  THIRD_PARTY_NOTICES). Облегчённый/диагностический комплект без
+  денойзера — только явный `-SkipDenoiser` (или `-SkipModels`); ONNX в
+  Git не добавлять. Управление — только `PipelineOptions.denoise →
+  Pocket.denoise_on` НА ЭКЗЕМПЛЯР (глобальных флагов нет). Таксономия
+  статусов: `Off` — очистка выключена пользователем; `Applied` — инференс
+  РЕАЛЬНО прошёл; `Missing` — файла модели нет; `Failed` — сбой
+  загрузки/инференса; `Skipped` — объективный пропуск без инференса
+  (пустой PCM / буфер короче окна сети N=960 на 48 кГц). Запрещено: Off
+  для неизвестного статуса или пустого отчёта, Applied без инференса,
+  подмена Missing/Failed, потеря ненулевых категорий в смешанной сводке.
+  Сводка `DenoiseReport` показывает ВСЕ фактические категории с причинами,
+  включая частичное применение; пустой отчёт — «нет данных»;
+  `SrtOutcome` обязан нести `denoise_report`; GUI предупреждает о
+  невыполнимой очистке ДО старта синтеза (файл/каталог/источник).
 - `crates/text-processing` — `chunking.rs` (порт `chunk_text`+
   `annotate_soft_breaks`+`terminate_bare_chunks`, golden 96 кейсов),
   `char_rules.rs` (порт `apply_char_rules`, golden 314), `pauses.rs`

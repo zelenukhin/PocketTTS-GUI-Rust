@@ -69,6 +69,22 @@ these model weights without explicit permission from their author. If you do
 not have redistribution rights, remove the `models/` directory and place your
 own licensed models there. See `LICENSES/MODEL-NOTICE.txt`.
 
+## DPDFNet speech-enhancement model (denoiser)
+
+Files (standard full kit): `models/ru-v2-fast/dpdfnet2_48khz_hr.onnx`,
+`models/ru-v2-slow/dpdfnet2_48khz_hr.onnx`.
+Source: https://huggingface.co/Ceva-IP/DPDFNet/tree/main/onnx
+File: `dpdfnet2_48khz_hr.onnx`, 10,493,337 bytes,
+SHA256 `7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B`.
+License: Apache License 2.0 — the complete license text is shipped as
+`LICENSES/DPDFNet-Apache-2.0.txt`.
+Attribution: DPDFNet speech-enhancement model by Ceva Inc. (Hugging Face
+repository `Ceva-IP/DPDFNet`), used unmodified for the optional
+"Очистка звука (DPDFNet)" feature. The upstream repository does not ship a
+separate NOTICE file; this attribution and the full license text accompany
+every copy of the model in the portable kit. Light/diagnostic kits built
+with `-SkipDenoiser`/`-SkipModels` do not contain the file or its license.
+
 ## Voice reference
 
 `voice/reference.wav` is user-supplied. The portable build does not claim a

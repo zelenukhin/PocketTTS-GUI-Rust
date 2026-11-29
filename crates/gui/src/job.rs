@@ -256,6 +256,32 @@ pub enum CharRulesLoad {
     Warning(String),
 }
 
+/// BUG-DENOISE: раннее предупреждение в журнал ДО загрузки пула: очистка
+/// (DPDFNet) включена флажком, но файла модели нет в каталоге модели.
+/// Статусы чанков будут Missing (не Off), выход побитово равен выключенной
+/// очистке — предупреждение называет файл, каталог и источник модели
+/// (Ceva-IP/DPDFNet), чтобы состояние можно было устранить действием, не
+/// дожидаясь конца синтеза. Чистая функция (юнит-тест без ONNX).
+pub fn denoise_missing_warning(requested: bool, model_dir: &Path) -> Option<String> {
+    if !requested {
+        return None;
+    }
+    let expected = model_dir.join(shtorm_engine::denoise::MODEL_FILE);
+    if expected.exists() {
+        return None;
+    }
+    Some(format!(
+        "ВНИМАНИЕ: флажок «Очистка звука (DPDFNet)» включён, но файл {} не найден \
+         в каталоге модели {} — синтез пройдёт БЕЗ очистки (каждый чанк получит \
+         статус «модель отсутствует», результат неотличим от выключенной очистки). \
+         Положите модель DPDFNet (Ceva-IP/DPDFNet, файл onnx/{}, ~10 МБ) \
+         в каталог модели и запустите задание снова.",
+        shtorm_engine::denoise::MODEL_FILE,
+        model_dir.display(),
+        shtorm_engine::denoise::MODEL_FILE
+    ))
+}
+
 /// char_rules из runtime.json модели (та же логика, что CLI --char-rules).
 pub fn load_char_rules(model_dir: &Path) -> CharRulesLoad {
     let p = model_dir.join("runtime.json");
@@ -551,6 +577,11 @@ pub fn execute_job(cfg: &JobConfig, cancel: &AtomicBool, emit: &dyn Fn(JobEvent)
         Err(e) => return fail(format!("{e:#}")),
     };
     emit(JobEvent::Log(format!("модель: {}", model_dir.display())));
+    // BUG-DENOISE: раннее предупреждение о невыполнимой очистке — ДО
+    // загрузки пула (не после potentially долгого синтеза)
+    if let Some(w) = denoise_missing_warning(s.denoise, &model_dir) {
+        emit(JobEvent::Log(w));
+    }
     let mut char_warning = None;
     let char_rules = match load_char_rules(&model_dir) {
         CharRulesLoad::Absent => None,
@@ -990,6 +1021,15 @@ pub fn execute_batch(
         workers: 0,
     });
 
+    // BUG-DENOISE: раннее предупреждение о невыполнимой очистке — одна
+    // проверка на весь пакет (каталог модели одинаков для всех файлов);
+    // ошибки резолва модельного каталога здесь не маскируются — их
+    // честно вернёт выбранный путь выполнения
+    if let Ok(dir) = resolve_model_dir(settings) {
+        if let Some(w) = denoise_missing_warning(settings.denoise, &dir) {
+            emit(JobEvent::Log(w));
+        }
+    }
     let ext = settings.format.extension_str().to_string();
     let overwrite = settings.overwrite_existing;
     let pool_enabled = std::env::var("SHTORM_GUI_BATCH_POOL").as_deref() != Ok("0");
@@ -2657,6 +2697,29 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("flow_lm_main.onnx"), b"fake").unwrap();
         d
+    }
+
+    /// BUG-DENOISE: раннее предупреждение — чистая функция без ONNX:
+    /// включённый флажок + отсутствие файла модели → Some(сообщение с
+    /// именем файла, каталогом и источником); выключенный флажок или
+    /// наличие файла → None.
+    #[test]
+    fn denoise_missing_warning_only_when_requested_and_absent() {
+        let d =
+            std::env::temp_dir().join(format!("denoise_warn_{}_{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&d).unwrap();
+        // файла модели нет
+        assert_eq!(denoise_missing_warning(false, &d), None, "флажок выключен");
+        let w = denoise_missing_warning(true, &d).expect("флажок включён, файла нет");
+        assert!(w.contains("dpdfnet2_48khz_hr.onnx"), "{w}");
+        assert!(w.contains(d.display().to_string().as_str()), "{w}");
+        assert!(w.contains("Ceva-IP/DPDFNet"), "{w}");
+        assert!(w.contains("БЕЗ очистки"), "{w}");
+        // файл появился — предупреждения нет
+        let f = d.join(shtorm_engine::denoise::MODEL_FILE);
+        std::fs::write(&f, b"fake").unwrap();
+        assert_eq!(denoise_missing_warning(true, &d), None);
+        assert_eq!(denoise_missing_warning(false, &d), None);
     }
 
     /// GuiSettings → PipelineOptions: КАЖДЫЙ параметр переносится без потерь
@@ -6071,5 +6134,337 @@ mod tests {
         for line in &table {
             eprintln!("{line}");
         }
+    }
+
+    // ==== BUG-DENOISE: реальные прогоны денойза (модель + ORT) ====
+    // Окружение:
+    //   DENOISE_TEST_MODEL_DIR — каталог модели Pocket, СОДЕРЖАЩИЙ
+    //     dpdfnet2_48khz_hr.onnx (полный комплект: 5 графов FP32 +
+    //     tokenizer + денойзер), например песочница с hardlink-моделями;
+    //   DENOISE_TEST_MODEL_NO_DENOISER — каталог БЕЗ dpdfnet
+    //     (по умолчанию — реальный пользовательский ru-v2-slow);
+    //   SHTORM_GUI_TEST_DEVICE=cuda — CUDA-инференс Pocket (денойзер
+    //     всегда CPU EP — как в production).
+    // Голос/ORT — как в остальных real-тестах.
+
+    fn denoise_real_model_dir() -> Option<PathBuf> {
+        std::env::var("DENOISE_TEST_MODEL_DIR")
+            .ok()
+            .map(PathBuf::from)
+    }
+
+    fn denoise_real_no_denoiser_dir() -> PathBuf {
+        std::env::var("DENOISE_TEST_MODEL_NO_DENOISER")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(REAL_ONNX_BASE).join("ru-v2-slow"))
+    }
+
+    fn denoise_real_settings(model_dir: &Path, denoise: bool, out_dir: &Path) -> GuiSettings {
+        let mut s = real_settings(OutputFormatChoice::Wav, out_dir);
+        s.model = ModelChoice::Custom;
+        s.model_dir = model_dir.display().to_string();
+        s.denoise = denoise;
+        s.brightness_db = 0.0; // изолировать эффект денойза от shelf-фильтра
+        s.chunk_log = true;
+        s.workers = Some(1);
+        s.clamped();
+        s
+    }
+
+    /// Сценарий жалобы: флажок включён, файла модели НЕТ — задание
+    /// завершается (не падает), журнал сообщает «модель отсутствует»
+    /// (не Off/не «выключен»), выход ПОБИТОВО равен прогону с выключенной
+    /// очисткой, раннее предупреждение приходит ДО запуска синтеза.
+    #[test]
+    #[ignore = "реальный синтез: модели + ORT; каталоги задаются DENOISE_TEST_MODEL_*"]
+    fn real_denoise_missing_matches_off_user_scenario() {
+        let d = tmpdir("denoise_missing");
+        let no_dn = denoise_real_no_denoiser_dir();
+        let text = "Стр+елки час+ов показ+ывали п+олночь, а стрелк+и заст+ыли.";
+        let run = |denoise: bool, tag: &str| {
+            let out_dir = d.join(tag);
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let s = denoise_real_settings(&no_dn, denoise, &out_dir);
+            let out = derive_out_path(&s);
+            let cfg = JobConfig {
+                settings: s,
+                text: text.into(),
+                out_path: out,
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let events: Arc<std::sync::Mutex<Vec<JobEvent>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let ev2 = Arc::clone(&events);
+            let emit = move |ev: JobEvent| {
+                ev2.lock().unwrap().push(ev);
+            };
+            let res = execute_job(&cfg, &cancel, &emit);
+            let events = events.lock().unwrap().clone();
+            (res, events)
+        };
+        let (res_off, ev_off) = run(false, "off");
+        assert_eq!(res_off.status, JobStatus::Completed, "{}", res_off.summary);
+        assert!(
+            res_off.summary.contains("денойз: выключен"),
+            "{}",
+            res_off.summary
+        );
+        let (res_on, ev_on) = run(true, "on_missing");
+        assert_eq!(res_on.status, JobStatus::Completed, "{}", res_on.summary);
+        assert!(
+            res_on
+                .summary
+                .contains("денойз: модель dpdfnet2_48khz_hr.onnx отсутствует"),
+            "{}",
+            res_on.summary
+        );
+        // раннее предупреждение — ДО загрузки пула (первое упоминание
+        // очистки в журнале, до события загрузки Pocket)
+        let first_warn = ev_on
+            .iter()
+            .position(|ev| matches!(ev, JobEvent::Log(l) if l.contains("dpdfnet2_48khz_hr.onnx")))
+            .expect("раннее предупреждение о модели денойза");
+        let pool_load = ev_on
+            .iter()
+            .position(|ev| matches!(ev, JobEvent::Log(l) if l.contains("постоянный чанк-пул")))
+            .expect("событие загрузки пула");
+        assert!(first_warn < pool_load, "предупреждение до старта синтеза");
+        assert!(
+            ev_off
+                .iter()
+                .all(|ev| !matches!(ev, JobEvent::Log(l) if l.contains("dpdfnet2_48khz_hr.onnx"))),
+            "при выключенном флажке предупреждения нет"
+        );
+        // очистка объективно не выполнялась: выход идентичен OFF
+        let off_wav = res_off.final_path.expect("off wav");
+        let on_wav = res_on.final_path.expect("on wav");
+        let a = std::fs::read(&off_wav).unwrap();
+        let b = std::fs::read(&on_wav).unwrap();
+        assert_eq!(a, b, "выход ON(missing) побитово == OFF");
+        // чанк-лог содержит per-chunk Missing (не Off)
+        let log = log_path_for(&on_wav);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("денойз Missing"), "{text}");
+        assert!(!text.contains("денойз Off"), "{text}");
+        eprintln!("[missing] off==on SHA256-совпадение подтверждено");
+    }
+
+    /// Доказательство реального применения и использования обработанного
+    /// PCM downstream (§6 ТЗ): один и тот же вход (детерминизм seed+index)
+    /// обрабатывается воркером с выключенным и включённым денойзом;
+    /// ON-выход == независимо пересчитанный буфер
+    /// trim+fade(resample(denoise(resample(x)))) — т.е. в дальнейшую
+    /// обработку ушёл именно очищенный PCM, а OFF-выход == trim+fade(x)
+    /// (нет регрессии синтеза с выключенным денойзом). Статусы: Applied.
+    #[test]
+    #[ignore = "реальный синтез: DENOISE_TEST_MODEL_DIR с dpdfnet2_48khz_hr.onnx"]
+    fn real_denoise_applied_downstream_proof() {
+        // Строгая семантика (P1 ревью №1): real-тест БЕЗ обязательной модели
+        // — явный FAIL (не молчаливый ok/skip); предусловие запуска описано
+        // в отчёте и HANDOFF.
+        let model_dir = denoise_real_model_dir().expect(
+            "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
+        );
+        assert!(
+            model_dir.join(shtorm_engine::denoise::MODEL_FILE).is_file(),
+            "в {} нет {}",
+            model_dir.display(),
+            shtorm_engine::denoise::MODEL_FILE
+        );
+        let d = tmpdir("denoise_proof");
+        let text = "Стр+елки час+ов показ+ывали п+олночь, а стрелк+и заст+ыли.";
+        let task = app_core::pool::Task {
+            index: 0,
+            model_text: text.into(),
+            pause_s: None,
+        };
+        let opts = |denoise: bool| {
+            let out_dir = d.join(if denoise { "on" } else { "off" });
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let s = denoise_real_settings(&model_dir, denoise, &out_dir);
+            pipeline_options(&s, model_dir.clone(), None)
+        };
+        // воркеры с одинаковым base_seed: say_chunk детерминирован (seed+index)
+        use app_core::pool::ChunkWorker as _;
+        let mut w_off = real_worker_factory(&opts(false), 42)(0, 42).unwrap();
+        let mut w_on = real_worker_factory(&opts(true), 42)(0, 42).unwrap();
+        let audio_off = w_off.process(&task).unwrap();
+        let audio_on = w_on.process(&task).unwrap();
+        assert_eq!(audio_off.denoise, app_core::pool::DenoiseChunkStatus::Off);
+        assert_eq!(
+            audio_on.denoise,
+            app_core::pool::DenoiseChunkStatus::Applied
+        );
+        // сигнал реально изменён очисткой
+        let min_len = audio_off.speech.len().min(audio_on.speech.len());
+        assert!(min_len > 0, "пустой выход");
+        let mut diff = 0usize;
+        for i in 0..min_len {
+            if (audio_off.speech[i] - audio_on.speech[i]).abs() > 1e-6 {
+                diff += 1;
+            }
+        }
+        let diff_pct = diff as f64 * 100.0 / min_len as f64;
+        assert!(
+            diff_pct > 1.0,
+            "очищенный сигнал совпал с исходным ({diff_pct:.3}% отличий) — \
+             сеть не изменила буфер?"
+        );
+        eprintln!("[proof] {diff_pct:.2}% сэмплов изменены очисткой");
+        // независимый пересчёт: x из этого же Pocket (детерминизм), далее
+        // точная цепочка воркера: clean -> resample -> срез -> trim -> fade
+        let mut engine = shtorm_engine::Pocket::load(
+            &model_dir,
+            &shtorm_engine::LoadOptions {
+                device: shtorm_engine::Device::Cpu,
+                threads: 4,
+                seed: Some(42),
+                precision: shtorm_engine::ModelPrecision::Fp32,
+                profile_dir: None,
+            },
+        )
+        .unwrap();
+        let x = engine.say_chunk(text, REAL_VOICE, 0).unwrap();
+        // OFF-выход воркера == trim+fade(x): инвариант отсутствия регрессии
+        // пути без денойза (та же DSP-цепочка, что в RealWorker::process)
+        {
+            let mut piece = x.clone();
+            piece = shtorm_engine::dsp::trim_edges(&piece, 0.02, 0.10, shtorm_engine::POCKET_RATE);
+            shtorm_engine::dsp::fade_out(&mut piece, shtorm_engine::POCKET_RATE);
+            assert_eq!(piece, audio_off.speech, "OFF: регрессия пути без денойза");
+        }
+        // ON-выход == trim+fade(resample(clean(resample(x))))
+        engine.denoise_on = true;
+        let cleaned = match engine.clean(&x) {
+            shtorm_engine::CleanOutcome::Applied(y) => y,
+            other => panic!("clean: {other:?}"),
+        };
+        let back = shtorm_engine::resample(
+            &cleaned,
+            shtorm_engine::denoise::RATE,
+            shtorm_engine::POCKET_RATE,
+        );
+        let mut piece = back[..back.len().min(x.len())].to_vec();
+        piece = shtorm_engine::dsp::trim_edges(&piece, 0.02, 0.10, shtorm_engine::POCKET_RATE);
+        shtorm_engine::dsp::fade_out(&mut piece, shtorm_engine::POCKET_RATE);
+        assert_eq!(
+            piece, audio_on.speech,
+            "ON: downstream получил НЕ очищенный буфер (или буфер другой обработки)"
+        );
+        eprintln!("[proof] ON-выход побитово == независимо пересчитанный cleaned-буфер");
+    }
+
+    /// Короткие/пустые буферы при включённой очистке — Skipped (не Off, не
+    /// Applied): сеть объективно не запускалась (пустой PCM; буфер короче
+    /// окна STFT N сэмплов на 48 кГц — 20 мс).
+    #[test]
+    #[ignore = "реальный движок: DENOISE_TEST_MODEL_DIR с dpdfnet2_48khz_hr.onnx"]
+    fn real_denoise_short_and_empty_buffers_are_skipped() {
+        // Строгая семантика (P1 ревью №1): real-тест БЕЗ обязательной модели
+        // — явный FAIL (не молчаливый ok/skip); предусловие запуска описано
+        // в отчёте и HANDOFF.
+        let model_dir = denoise_real_model_dir().expect(
+            "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
+        );
+        let mut engine = shtorm_engine::Pocket::load(
+            &model_dir,
+            &shtorm_engine::LoadOptions {
+                device: shtorm_engine::Device::Cpu,
+                threads: 4,
+                seed: Some(42),
+                precision: shtorm_engine::ModelPrecision::Fp32,
+                profile_dir: None,
+            },
+        )
+        .unwrap();
+        engine.denoise_on = true;
+        match engine.clean(&[]) {
+            shtorm_engine::CleanOutcome::Skipped(r) => {
+                assert!(r.contains("пустой PCM"), "{r}");
+            }
+            other => panic!("пустой буфер: {other:?} (ожидался Skipped)"),
+        }
+        // короче окна: x < N/2 на 24 кГц => up (48 кГц) < N — сети нечего
+        // обрабатывать
+        let short = vec![0.1f32; shtorm_engine::denoise::N / 4];
+        match engine.clean(&short) {
+            shtorm_engine::CleanOutcome::Skipped(r) => {
+                assert!(r.contains("короче окна сети"), "{r}");
+            }
+            other => panic!("короткий буфер: {other:?} (ожидался Skipped)"),
+        }
+        // пустой буфер даже БЕЗ модели в каталоге — тоже Skipped (не Off):
+        // классификация не зависит от наличия файла
+        let no_dn = denoise_real_no_denoiser_dir();
+        let mut engine2 = shtorm_engine::Pocket::load(
+            &no_dn,
+            &shtorm_engine::LoadOptions {
+                device: shtorm_engine::Device::Cpu,
+                threads: 4,
+                seed: Some(42),
+                precision: shtorm_engine::ModelPrecision::Fp32,
+                profile_dir: None,
+            },
+        )
+        .unwrap();
+        engine2.denoise_on = true;
+        match engine2.clean(&[]) {
+            shtorm_engine::CleanOutcome::Skipped(_) => {}
+            other => panic!("пустой буфер без модели: {other:?}"),
+        }
+        match engine2.clean(&[0.05f32; 100]) {
+            // файл модели отсутствует — честный Missing ДО классификации длины
+            shtorm_engine::CleanOutcome::ModelMissing => {}
+            other => panic!("короткий буфер без модели: {other:?}"),
+        }
+    }
+
+    /// Переключение OFF → ON → OFF между заданиями в ОДНОМ процессе без
+    /// перезапуска: настройки каждого задания читаются заново, пул
+    /// создаётся на задание, состояние денойза не «протекает» между
+    /// заданиями (журнал каждого задания отражает его собственный флажок).
+    #[test]
+    #[ignore = "реальный синтез: DENOISE_TEST_MODEL_DIR с dpdfnet2_48khz_hr.onnx"]
+    fn real_denoise_off_on_off_between_jobs_without_restart() {
+        // Строгая семантика (P1 ревью №1): real-тест БЕЗ обязательной модели
+        // — явный FAIL (не молчаливый ok/skip); предусловие запуска описано
+        // в отчёте и HANDOFF.
+        let model_dir = denoise_real_model_dir().expect(
+            "DENOISE_TEST_MODEL_DIR обязателен: каталог Pocket-модели с dpdfnet2_48khz_hr.onnx (Ceva-IP/DPDFNet, SHA256 7F0575A5…14B) — без него тест падает явно, а не считается PASS",
+        );
+        let d = tmpdir("denoise_switch");
+        let text = "Стр+елки час+ов показ+ывали п+олночь, а стрелк+и заст+ыли.";
+        let run = |tag: &str, dir: &Path, denoise: bool| {
+            let out_dir = d.join(tag);
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let s = denoise_real_settings(dir, denoise, &out_dir);
+            let out = derive_out_path(&s);
+            let cfg = JobConfig {
+                settings: s,
+                text: text.into(),
+                out_path: out,
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let res = execute_job(&cfg, &cancel, &|_| {});
+            assert_eq!(res.status, JobStatus::Completed, "[{tag}] {}", res.summary);
+            (res.summary, res.final_path.expect("wav создан"))
+        };
+        let (s1, f1) = run("off1", &model_dir, false);
+        assert!(s1.contains("денойз: выключен"), "{s1}");
+        let (s2, f2) = run("on", &model_dir, true);
+        assert!(s2.contains("денойз: применён к "), "{s2}");
+        assert!(!s2.contains("выключен"), "{s2}");
+        let (s3, f3) = run("off2", &model_dir, false);
+        assert!(s3.contains("денойз: выключен"), "{s3}");
+        // задания независимы: ON-выход отличается от OFF (очистка применилась)
+        let a = std::fs::read(&f1).unwrap();
+        let b = std::fs::read(&f2).unwrap();
+        assert_ne!(a, b, "ON-задание применило очистку к тому же входу");
+        let c = std::fs::read(&f3).unwrap();
+        assert_eq!(
+            a, c,
+            "повторное OFF-задание идентично первому (детерминизм)"
+        );
+        eprintln!("[switch] OFF→ON→OFF в одном процессе: статусы и файлы корректны");
     }
 }

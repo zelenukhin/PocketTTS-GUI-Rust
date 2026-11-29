@@ -23,26 +23,24 @@ use ort::value::Tensor;
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const RATE: u32 = 48_000;
 pub const MODEL_FILE: &str = "dpdfnet2_48khz_hr.onnx";
-const N: usize = 960;
+/// Окно STFT (точек): минимальная длина входа (на 48 кГц), которую сеть
+/// способна обработать; короче — вход возвращается без инференса (`run`).
+pub const N: usize = 960;
 const HOP: usize = 480;
 const BINS: usize = N / 2 + 1;
 /// The original sound kept under the cleaned one: −12 dB (what was chosen by ear).
 pub const ATTENUATION_LIMIT_DB: f32 = 12.0;
 
-/// On / off (GUI checkbox «Очистка звука нейросетью»).
-static ON: AtomicBool = AtomicBool::new(false);
-
-pub fn set_enabled(on: bool) {
-    ON.store(on, Ordering::Relaxed);
-}
-pub fn enabled() -> bool {
-    ON.load(Ordering::Relaxed)
-}
+// BUG-DENOISE: удалён отдельный глобальный AtomicBool ON + set_enabled/
+// enabled (порт-вестige teratts-android). Он НЕ подключён ни к одному
+// производственному пути (включает/выключает очистку GuiSettings.denoise →
+// PipelineOptions.denoise → Pocket.denoise_on НА КАЖДЫЙ экземпляр движка,
+// A4), а комментарий «GUI checkbox» вводил в заблуждение и провоцировал
+// гонку при нескольких воркерах. Глобального управления нет и не нужно.
 
 pub struct Denoiser {
     session: Session,
