@@ -83,6 +83,10 @@ pub fn execute_srt_job(
         Err(e) => return fail(format!("{e:#}")),
     };
     emit(JobEvent::Log(format!("модель: {}", model_dir.display())));
+    // BUG-DENOISE: раннее предупреждение о невыполнимой очистке (как TXT)
+    if let Some(w) = crate::job::denoise_missing_warning(s.denoise, &model_dir) {
+        emit(JobEvent::Log(w));
+    }
     let char_rules = match load_char_rules(&model_dir) {
         CharRulesLoad::Loaded(rules) => Some(rules),
         CharRulesLoad::Absent => None,
@@ -279,7 +283,7 @@ fn finish_srt_outcome(
         .count();
     let tempo_cues = o.timing_rows.iter().filter(|d| d.tempo.is_some()).count();
     let mut summary = format!(
-        "{prefix}: {} (дорожка {:.2} с: речь {:.2} с; реплик {}/{}; чанков {}; ускорено {}; опозданий {})",
+        "{prefix}: {} (дорожка {:.2} с: речь {:.2} с; реплик {}/{}; чанков {}; ускорено {}; опозданий {}; денойз: {})",
         out_path.display(),
         track_s,
         speech_s,
@@ -288,6 +292,7 @@ fn finish_srt_outcome(
         o.total_chunks,
         tempo_cues,
         late_cues,
+        o.denoise_report.summary()
     );
     for w in &o.warnings {
         summary.push_str(&format!("; ВНИМАНИЕ: {w}"));
@@ -409,6 +414,10 @@ pub fn execute_srt_batch(
         Ok(d) => d,
         Err(e) => return JobResult::failed(format!("{e:#}")),
     };
+    // BUG-DENOISE: раннее предупреждение о невыполнимой очистке (как TXT)
+    if let Some(w) = crate::job::denoise_missing_warning(s.denoise, &model_dir) {
+        emit(JobEvent::Log(w));
+    }
     let char_rules = match load_char_rules(&model_dir) {
         CharRulesLoad::Loaded(rules) => Some(rules),
         CharRulesLoad::Absent => None,
@@ -1167,5 +1176,75 @@ mod tests {
         assert!(out_root.join("one.wav").is_file());
         assert!(out_root.join("sub").join("two.wav").is_file());
         assert!(!out_root.join("note.wav").exists(), "txt не озвучивается");
+    }
+
+    /// BUG-DENOISE: реальный SRT-прогон с включённой очисткой — журнал
+    /// обязан сообщать фактическое состояние денойза (раньше SrtOutcome
+    /// терял статистику пула и SRT молчал о денойзе при любом флажке):
+    /// с моделью — «применён к N чанк(ам)», без модели — «модель …
+    /// отсутствует» + раннее предупреждение до запуска синтеза.
+    /// Модель с денойзером — DENOISE_TEST_MODEL_DIR (Custom-каталог).
+    #[test]
+    #[ignore = "реальный SRT-синтез: модели + ORT; DENOISE_TEST_MODEL_DIR"]
+    fn real_srt_denoise_reported_in_summary() {
+        let d = srt_tmpdir("denoise");
+        let run = |tag: &str, model_dir: &Path| {
+            let out = d.join(format!("{tag}.wav"));
+            let mut s = real_srt_settings(crate::settings::OutputFormatChoice::Wav, &d);
+            s.model = crate::settings::ModelChoice::Custom;
+            s.model_dir = model_dir.display().to_string();
+            s.denoise = true;
+            s.clamped();
+            let cfg = SrtJobConfig {
+                settings: s,
+                srt_bytes: REAL_SRT.as_bytes().to_vec(),
+                source_name: "real.srt".into(),
+                out_path: out.clone(),
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let events: Arc<std::sync::Mutex<Vec<JobEvent>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let ev2 = Arc::clone(&events);
+            let emit: SharedEmit = Arc::new(move |ev| ev2.lock().unwrap().push(ev));
+            let r = execute_srt_job(&cfg, &cancel, &emit);
+            assert_eq!(r.status, JobStatus::Completed, "[{tag}] {}", r.summary);
+            let events = events.lock().unwrap().clone();
+            (r.summary, events)
+        };
+        let model_dir = match std::env::var("DENOISE_TEST_MODEL_DIR") {
+            Ok(v) => std::path::PathBuf::from(v),
+            Err(_) => {
+                eprintln!(
+                    "SKIP: DENOISE_TEST_MODEL_DIR не задан — проверяется только ветка Missing \
+                     (без dpdfnet) на обычном каталоге моделей"
+                );
+                let base =
+                    std::env::var("SRT_TEST_ONNX_BASE").unwrap_or_else(|_| REAL_ONNX_BASE.into());
+                std::path::PathBuf::from(base).join("ru-v2-slow")
+            }
+        };
+        let has_denoiser = model_dir.join("dpdfnet2_48khz_hr.onnx").is_file();
+        let (summary, events) = run("on", &model_dir);
+        if has_denoiser {
+            assert!(
+                summary.contains("денойз: применён к"),
+                "SRT-сводка обязана сообщать о применённой очистке: {summary}"
+            );
+            let log = std::fs::read_to_string(d.join("on_log.txt")).unwrap();
+            assert!(
+                log.contains("Денойз: применён к"),
+                "лог таймингов SRT содержит сводку: {log}"
+            );
+        } else {
+            // каталог БЕЗ модели денойза: ранняя диагностика + Missing
+            assert!(
+                summary.contains("денойз: модель dpdfnet2_48khz_hr.onnx отсутствует"),
+                "SRT-сводка обязана сообщать об отсутствии модели: {summary}"
+            );
+            let warn = events
+                .iter()
+                .any(|ev| matches!(ev, JobEvent::Log(l) if l.contains("dpdfnet2_48khz_hr.onnx")));
+            assert!(warn, "раннее предупреждение в журнале SRT-задания");
+        }
     }
 }

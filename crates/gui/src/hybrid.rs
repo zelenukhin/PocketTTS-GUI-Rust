@@ -1053,17 +1053,31 @@ fn denoise_tag(d: &app_core::pool::DenoiseChunkStatus) -> String {
         DenoiseChunkStatus::Off => "off".into(),
         DenoiseChunkStatus::Missing => "missing".into(),
         DenoiseChunkStatus::Failed(e) => format!("failed: {e}"),
+        DenoiseChunkStatus::Skipped(r) => format!("skipped: {r}"),
     }
 }
 
 /// Обратное преобразование тега денойза (для отчётов диспетчера).
+/// BUG-DENOISE: префиксы `failed:`/`skipped:` срезаются при разборе —
+/// раньше текст ошибки после IPC содержал вшитый префикс тега
+/// («failed: нет DLL» вместо «нет DLL»); `skipped: …` обязан разбираться
+/// ДО catch-all — иначе объективный пропуск превращается в Failed
+/// (старые теги applied/off/missing не меняются).
 pub fn denoise_from_tag(tag: &str) -> app_core::pool::DenoiseChunkStatus {
     use app_core::pool::DenoiseChunkStatus;
     match tag {
         "applied" => DenoiseChunkStatus::Applied,
         "off" => DenoiseChunkStatus::Off,
         "missing" => DenoiseChunkStatus::Missing,
-        other => DenoiseChunkStatus::Failed(other.to_string()),
+        other => {
+            if let Some(r) = other.strip_prefix("skipped: ") {
+                DenoiseChunkStatus::Skipped(r.to_string())
+            } else if let Some(e) = other.strip_prefix("failed: ") {
+                DenoiseChunkStatus::Failed(e.to_string())
+            } else {
+                DenoiseChunkStatus::Failed(other.to_string())
+            }
+        }
     }
 }
 
@@ -2512,6 +2526,35 @@ pub fn run_hybrid(d: &HybridDriver) -> Result<HybridOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BUG-DENOISE: IPC-тег денойза — двусторонний roundtrip для ВСЕХ
+    /// статусов, включая новый «skipped: …» (объективный пропуск без
+    /// инференса обязан проходить диспетчер, не превращаясь в Failed);
+    /// неизвестный тег по-прежнему Failed (обратная совместимость).
+    #[test]
+    fn denoise_tag_roundtrip_all_statuses() {
+        use app_core::pool::DenoiseChunkStatus as S;
+        let cases = vec![
+            S::Applied,
+            S::Off,
+            S::Missing,
+            S::Failed("нет DLL".into()),
+            S::Skipped("пустой PCM — нечего чистить".into()),
+        ];
+        for c in cases {
+            assert_eq!(denoise_from_tag(&denoise_tag(&c)), c, "roundtrip {c:?}");
+        }
+        // старые теги читаются как прежде
+        assert_eq!(denoise_from_tag("applied"), S::Applied);
+        assert_eq!(denoise_from_tag("off"), S::Off);
+        assert_eq!(denoise_from_tag("missing"), S::Missing);
+        assert_eq!(
+            denoise_from_tag("failed: что-то"),
+            S::Failed("что-то".into())
+        );
+        // неизвестный тег — Failed (не паника, не Off)
+        assert_eq!(denoise_from_tag("мусор"), S::Failed("мусор".into()));
+    }
 
     fn sandbox(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

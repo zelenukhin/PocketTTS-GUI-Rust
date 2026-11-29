@@ -697,6 +697,12 @@ fn run_one_file(
                                         denoise.first_error = Some(e);
                                     }
                                 }
+                                app_core::pool::DenoiseChunkStatus::Skipped(r) => {
+                                    denoise.skipped += 1;
+                                    if denoise.first_skip.is_none() {
+                                        denoise.first_skip = Some(r);
+                                    }
+                                }
                             }
                             let pause = if next_emit + 1 == total {
                                 None // последний чанк файла — без паузы
